@@ -127,7 +127,7 @@ def _error(line: int, rule: str, field: str, message: str) -> TaskError:
     return TaskError(line=line, rule=rule, field=field, message=message)
 
 
-def _choices(values: frozenset[str]) -> str:
+def _format_choices(values: frozenset[str]) -> str:
     return ", ".join(sorted(values))
 
 
@@ -180,7 +180,7 @@ def validate_task(record: object, *, line: int = 1) -> list[TaskError]:
                 line,
                 "invalid_category",
                 "category",
-                f"category must be one of: {_choices(CATEGORIES)}",
+                f"category must be one of: {_format_choices(CATEGORIES)}",
             )
         )
 
@@ -237,7 +237,7 @@ def validate_task(record: object, *, line: int = 1) -> list[TaskError]:
                 line,
                 "invalid_metric",
                 "metric_name",
-                f"metric_name must be one of: {_choices(METRICS)}",
+                f"metric_name must be one of: {_format_choices(METRICS)}",
             )
         )
 
@@ -249,7 +249,7 @@ def validate_task(record: object, *, line: int = 1) -> list[TaskError]:
                 line,
                 "invalid_post_process",
                 "post_process",
-                f"post_process must be one of: {_choices(POST_PROCESS_RULES)}",
+                f"post_process must be one of: {_format_choices(POST_PROCESS_RULES)}",
             )
         )
 
@@ -332,7 +332,7 @@ def validate_task(record: object, *, line: int = 1) -> list[TaskError]:
                     "metric_category_mismatch",
                     "metric_name",
                     f"category {category!r} does not allow metric {metric!r}; "
-                    f"allowed: {_choices(allowed_metrics)}",
+                    f"allowed: {_format_choices(allowed_metrics)}",
                 )
             )
 
@@ -345,7 +345,7 @@ def validate_task(record: object, *, line: int = 1) -> list[TaskError]:
                     "post_process_category_mismatch",
                     "post_process",
                     f"category {category!r} does not allow post_process {post_rule!r}; "
-                    f"allowed: {_choices(allowed_rules)}",
+                    f"allowed: {_format_choices(allowed_rules)}",
                 )
             )
 
@@ -444,6 +444,21 @@ def render(task: TaskSpec) -> str:
     return "\n\n".join(parts)
 
 
+def extract_code_block(text: str) -> str:
+    lines = text.splitlines()
+    opening: int | None = None
+    for index, line in enumerate(lines):
+        if line.lstrip().startswith("```"):
+            opening = index
+            break
+    if opening is None:
+        return ""
+    for index in range(opening + 1, len(lines)):
+        if lines[index].lstrip().startswith("```"):
+            return "\n".join(lines[opening + 1 : index])
+    return ""
+
+
 def post_process(text: str, rule: PostProcessRule) -> str:
     """Apply exactly one deterministic, stateless normalization rule."""
     if rule == "none":
@@ -456,18 +471,7 @@ def post_process(text: str, rule: PostProcessRule) -> str:
         match = re.search(r"[A-E]", text)
         return match.group(0) if match is not None else ""
     if rule == "extract_code_block":
-        lines = text.splitlines()
-        opening: int | None = None
-        for index, line in enumerate(lines):
-            if line.lstrip().startswith("```"):
-                opening = index
-                break
-        if opening is None:
-            return ""
-        for index in range(opening + 1, len(lines)):
-            if lines[index].lstrip().startswith("```"):
-                return "\n".join(lines[opening + 1 : index])
-        return ""
+        return extract_code_block(text)
     if rule == "extract_first_line":
         for line in text.splitlines():
             stripped = line.strip()

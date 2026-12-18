@@ -18,6 +18,7 @@ from typing import (
     Final,
     Literal,
     NamedTuple,
+    NoReturn,
     NotRequired,
     Sequence,
     TypedDict,
@@ -124,22 +125,118 @@ class FixtureValidationError(ValueError):
         )
 
 
-def _error(line: int, rule: str, field: str, message: str) -> TaskError:
+def _task_error(line: int, rule: str, field: str, message: str) -> TaskError:
     return TaskError(line=line, rule=rule, field=field, message=message)
 
 
-def _choices(values: frozenset[str]) -> str:
+def _format_choices(values: frozenset[str]) -> str:
     return ", ".join(sorted(values))
 
 
-def _reject_json_constant(value: str) -> object:
+def _reject_json_constant(value: str) -> NoReturn:
     raise ValueError(f"invalid JSON constant {value!r}")
+
+
+def _validate_prompt(prompt: object, *, line: int) -> list[TaskError]:
+    if not isinstance(prompt, str):
+        return [_task_error(line, "invalid_prompt", "prompt", "prompt must be a string")]
+    if not prompt.strip():
+        return [_task_error(line, "invalid_prompt", "prompt", "prompt must not be empty")]
+    if prompt != prompt.rstrip() or any(
+        part != part.rstrip() for part in prompt.splitlines()
+    ):
+        return [
+            _task_error(
+                line,
+                "invalid_prompt",
+                "prompt",
+                "prompt must not contain trailing whitespace",
+            )
+        ]
+    if any(not part.strip() for part in prompt.splitlines()):
+        return [
+            _task_error(
+                line,
+                "invalid_prompt",
+                "prompt",
+                "prompt must not contain a blank line",
+            )
+        ]
+    return []
+
+
+def _validate_few_shot_examples(
+    examples: object, *, line: int
+) -> list[TaskError]:
+    if not isinstance(examples, list):
+        return [
+            _task_error(
+                line,
+                "invalid_few_shot_examples",
+                "few_shot_examples",
+                "few_shot_examples must be a list",
+            )
+        ]
+    if len(examples) > MAX_FEW_SHOT_EXAMPLES:
+        return [
+            _task_error(
+                line,
+                "invalid_few_shot_examples",
+                "few_shot_examples",
+                f"few_shot_examples must contain at most {MAX_FEW_SHOT_EXAMPLES} entries; "
+                f"got {len(examples)}",
+            )
+        ]
+    errors: list[TaskError] = []
+    for index, example in enumerate(examples):
+        field = f"few_shot_examples[{index}]"
+        if not isinstance(example, dict):
+            errors.append(
+                _task_error(
+                    line,
+                    "invalid_few_shot_examples",
+                    field,
+                    "few-shot example must be an object",
+                )
+            )
+            continue
+        if set(example) != FEW_SHOT_KEYS:
+            errors.append(
+                _task_error(
+                    line,
+                    "invalid_few_shot_examples",
+                    field,
+                    "few-shot example must contain exactly prompt and completion",
+                )
+            )
+            continue
+        example_prompt = example["prompt"]
+        completion = example["completion"]
+        if not isinstance(example_prompt, str) or not example_prompt.strip():
+            errors.append(
+                _task_error(
+                    line,
+                    "invalid_few_shot_examples",
+                    field,
+                    "few-shot prompt must be a non-empty string",
+                )
+            )
+        if not isinstance(completion, str) or not completion.strip():
+            errors.append(
+                _task_error(
+                    line,
+                    "invalid_few_shot_examples",
+                    field,
+                    "few-shot completion must be a non-empty string",
+                )
+            )
+    return errors
 
 
 def validate_task(record: object, *, line: int = 1) -> list[TaskError]:
     """Validate one record, returning every record-local error it violates."""
     if not isinstance(record, dict):
-        return [_error(line, "record_not_object", "$", "task record must be a JSON object")]
+        return [_task_error(line, "record_not_object", "$", "task record must be a JSON object")]
 
     errors: list[TaskError] = []
 
@@ -148,13 +245,13 @@ def validate_task(record: object, *, line: int = 1) -> list[TaskError]:
     ]
     for key in sorted(unknown, key=str):
         errors.append(
-            _error(line, "unknown_field", str(key), f"unknown top-level field {key!r}")
+            _task_error(line, "unknown_field", str(key), f"unknown top-level field {key!r}")
         )
 
     for field in REQUIRED_FIELDS:
         if field not in record:
             errors.append(
-                _error(line, "missing_field", field, f"missing required field {field!r}")
+                _task_error(line, "missing_field", field, f"missing required field {field!r}")
             )
 
     task_id = record.get("task_id")
@@ -165,7 +262,7 @@ def validate_task(record: object, *, line: int = 1) -> list[TaskError]:
     )
     if "task_id" in record and not task_id_ok:
         errors.append(
-            _error(
+            _task_error(
                 line,
                 "invalid_task_id",
                 "task_id",
@@ -177,40 +274,16 @@ def validate_task(record: object, *, line: int = 1) -> list[TaskError]:
     category_ok = isinstance(category, str) and category in CATEGORIES
     if "category" in record and not category_ok:
         errors.append(
-            _error(
+            _task_error(
                 line,
                 "invalid_category",
                 "category",
-                f"category must be one of: {_choices(CATEGORIES)}",
+                f"category must be one of: {_format_choices(CATEGORIES)}",
             )
         )
 
-    prompt = record.get("prompt")
     if "prompt" in record:
-        if not isinstance(prompt, str):
-            errors.append(_error(line, "invalid_prompt", "prompt", "prompt must be a string"))
-        elif not prompt.strip():
-            errors.append(_error(line, "invalid_prompt", "prompt", "prompt must not be empty"))
-        elif prompt != prompt.rstrip() or any(
-            part != part.rstrip() for part in prompt.splitlines()
-        ):
-            errors.append(
-                _error(
-                    line,
-                    "invalid_prompt",
-                    "prompt",
-                    "prompt must not contain trailing whitespace",
-                )
-            )
-        elif any(not part.strip() for part in prompt.splitlines()):
-            errors.append(
-                _error(
-                    line,
-                    "invalid_prompt",
-                    "prompt",
-                    "prompt must not contain a blank line",
-                )
-            )
+        errors.extend(_validate_prompt(record.get("prompt"), line=line))
 
     targets = record.get("targets")
     targets_ok = (
@@ -222,7 +295,7 @@ def validate_task(record: object, *, line: int = 1) -> list[TaskError]:
     )
     if "targets" in record and not targets_ok:
         errors.append(
-            _error(
+            _task_error(
                 line,
                 "invalid_targets",
                 "targets",
@@ -234,11 +307,11 @@ def validate_task(record: object, *, line: int = 1) -> list[TaskError]:
     metric_ok = isinstance(metric, str) and metric in METRICS
     if "metric_name" in record and not metric_ok:
         errors.append(
-            _error(
+            _task_error(
                 line,
                 "invalid_metric",
                 "metric_name",
-                f"metric_name must be one of: {_choices(METRICS)}",
+                f"metric_name must be one of: {_format_choices(METRICS)}",
             )
         )
 
@@ -246,94 +319,34 @@ def validate_task(record: object, *, line: int = 1) -> list[TaskError]:
     post_ok = isinstance(post_rule, str) and post_rule in POST_PROCESS_RULES
     if "post_process" in record and not post_ok:
         errors.append(
-            _error(
+            _task_error(
                 line,
                 "invalid_post_process",
                 "post_process",
-                f"post_process must be one of: {_choices(POST_PROCESS_RULES)}",
+                f"post_process must be one of: {_format_choices(POST_PROCESS_RULES)}",
             )
         )
 
     if "few_shot_examples" in record:
-        examples = record["few_shot_examples"]
-        if not isinstance(examples, list):
-            errors.append(
-                _error(
-                    line,
-                    "invalid_few_shot_examples",
-                    "few_shot_examples",
-                    "few_shot_examples must be a list",
-                )
-            )
-        elif len(examples) > MAX_FEW_SHOT_EXAMPLES:
-            errors.append(
-                _error(
-                    line,
-                    "invalid_few_shot_examples",
-                    "few_shot_examples",
-                    f"few_shot_examples must contain at most {MAX_FEW_SHOT_EXAMPLES} entries; "
-                    f"got {len(examples)}",
-                )
-            )
-        else:
-            for index, example in enumerate(examples):
-                field = f"few_shot_examples[{index}]"
-                if not isinstance(example, dict):
-                    errors.append(
-                        _error(
-                            line,
-                            "invalid_few_shot_examples",
-                            field,
-                            "few-shot example must be an object",
-                        )
-                    )
-                    continue
-                if set(example) != FEW_SHOT_KEYS:
-                    errors.append(
-                        _error(
-                            line,
-                            "invalid_few_shot_examples",
-                            field,
-                            "few-shot example must contain exactly prompt and completion",
-                        )
-                    )
-                    continue
-                example_prompt = example["prompt"]
-                completion = example["completion"]
-                if not isinstance(example_prompt, str) or not example_prompt.strip():
-                    errors.append(
-                        _error(
-                            line,
-                            "invalid_few_shot_examples",
-                            field,
-                            "few-shot prompt must be a non-empty string",
-                        )
-                    )
-                if not isinstance(completion, str) or not completion.strip():
-                    errors.append(
-                        _error(
-                            line,
-                            "invalid_few_shot_examples",
-                            field,
-                            "few-shot completion must be a non-empty string",
-                        )
-                    )
+        errors.extend(
+            _validate_few_shot_examples(record["few_shot_examples"], line=line)
+        )
 
     if "metadata" in record and not isinstance(record["metadata"], dict):
         errors.append(
-            _error(line, "invalid_metadata", "metadata", "metadata must be an object")
+            _task_error(line, "invalid_metadata", "metadata", "metadata must be an object")
         )
 
     if category_ok and metric_ok and category in CATEGORY_RULES:
         allowed_metrics = CATEGORY_RULES[category].metrics
         if metric not in allowed_metrics:
             errors.append(
-                _error(
+                _task_error(
                     line,
                     "metric_category_mismatch",
                     "metric_name",
                     f"category {category!r} does not allow metric {metric!r}; "
-                    f"allowed: {_choices(allowed_metrics)}",
+                    f"allowed: {_format_choices(allowed_metrics)}",
                 )
             )
 
@@ -341,12 +354,12 @@ def validate_task(record: object, *, line: int = 1) -> list[TaskError]:
         allowed_rules = CATEGORY_RULES[category].post_process
         if post_rule not in allowed_rules:
             errors.append(
-                _error(
+                _task_error(
                     line,
                     "post_process_category_mismatch",
                     "post_process",
                     f"category {category!r} does not allow post_process {post_rule!r}; "
-                    f"allowed: {_choices(allowed_rules)}",
+                    f"allowed: {_format_choices(allowed_rules)}",
                 )
             )
 
@@ -357,7 +370,7 @@ def validate_task(record: object, *, line: int = 1) -> list[TaskError]:
             or MCQ_TARGET_RE.fullmatch(targets[0]) is None
         ):
             errors.append(
-                _error(
+                _task_error(
                     line,
                     "invalid_mcq_targets",
                     "targets",
@@ -373,7 +386,7 @@ def validate_file(path: str | Path) -> tuple[list[TaskSpec], list[TaskError]]:
     fixture_path = Path(path)
     validated: list[TaskSpec] = []
     errors: list[TaskError] = []
-    seen: dict[str, int] = {}
+    first_line_by_task_id: dict[str, int] = {}
 
     with fixture_path.open("rb") as handle:
         for line_number, raw_line in enumerate(handle, start=1):
@@ -381,7 +394,7 @@ def validate_file(path: str | Path) -> tuple[list[TaskSpec], list[TaskError]]:
                 text = raw_line.decode("utf-8")
             except UnicodeDecodeError as exc:
                 errors.append(
-                    _error(line_number, "parse_error", "$", f"invalid UTF-8: {exc}")
+                    _task_error(line_number, "parse_error", "$", f"invalid UTF-8: {exc}")
                 )
                 continue
 
@@ -389,7 +402,7 @@ def validate_file(path: str | Path) -> tuple[list[TaskSpec], list[TaskError]]:
                 record = json.loads(text, parse_constant=_reject_json_constant)
             except json.JSONDecodeError as exc:
                 errors.append(
-                    _error(
+                    _task_error(
                         line_number,
                         "parse_error",
                         "$",
@@ -399,7 +412,7 @@ def validate_file(path: str | Path) -> tuple[list[TaskSpec], list[TaskError]]:
                 continue
             except (ValueError, RecursionError) as exc:
                 errors.append(
-                    _error(
+                    _task_error(
                         line_number,
                         "parse_error",
                         "$",
@@ -415,18 +428,18 @@ def validate_file(path: str | Path) -> tuple[list[TaskSpec], list[TaskError]]:
 
             task = cast(TaskSpec, record)
             task_id = task["task_id"]
-            if task_id in seen:
+            if task_id in first_line_by_task_id:
                 errors.append(
-                    _error(
+                    _task_error(
                         line_number,
                         "duplicate_task_id",
                         "task_id",
-                        f"task_id {task_id!r} already used on line {seen[task_id]}",
+                        f"task_id {task_id!r} already used on line {first_line_by_task_id[task_id]}",
                     )
                 )
                 continue
 
-            seen[task_id] = line_number
+            first_line_by_task_id[task_id] = line_number
             validated.append(task)
 
     return validated, errors

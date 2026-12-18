@@ -126,7 +126,7 @@ def test_write_json_is_atomic_on_serialization_failure(tmp_path: Path) -> None:
     report_path.write_text(original, encoding="utf-8")
 
     with pytest.raises(ValueError):
-        main_module._write_json(report_path, {"bad": float("nan")})
+        main_module._write_json_atomic(report_path, {"bad": float("nan")})
 
     assert report_path.read_text(encoding="utf-8") == original
     assert [path.name for path in tmp_path.iterdir()] == ["report.json"]
@@ -144,7 +144,7 @@ def test_write_json_cleans_temp_file_when_replace_fails(
 
     monkeypatch.setattr(main_module.os, "replace", fail_replace)
     with pytest.raises(OSError, match="replace failed"):
-        main_module._write_json(report_path, {"ok": True})
+        main_module._write_json_atomic(report_path, {"ok": True})
 
     assert report_path.read_text(encoding="utf-8") == original
     assert [path.name for path in tmp_path.iterdir()] == ["report.json"]

@@ -6,20 +6,23 @@ import json
 import math
 import time
 from collections.abc import Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
+from typing import Final, Literal
 
 from eval_runner.adapter import Generation, ModelAdapter
 from eval_runner.aggregation import (
+    DEFAULT_ALPHA,
     EvalRun,
     LeaderboardRow,
     PairwiseDiff,
+    PUBLIC_BOOTSTRAP_SAMPLES,
     build_report,
     render_markdown,
     render_pairwise_markdown,
 )
 from eval_runner.calibration import CalibrationReport
-from eval_runner.code_exec import ExecResult, run_candidate
+from eval_runner.code_exec import DEFAULT_TIMEOUT_S, score_code
 from eval_runner.metrics import score as score_text
 from eval_runner.tasks import (
     BINARY_METRICS,
@@ -30,11 +33,14 @@ from eval_runner.tasks import (
     validate_task,
 )
 
-SCHEMA_VERSION = 1
-DEFAULT_BOOTSTRAP_SAMPLES = 500
-DEFAULT_SEED = 7
-DEFAULT_CODE_TIMEOUT_S = 2.0
-DEFAULT_WORKERS = 8
+SCHEMA_VERSION: Final[int] = 1
+DEFAULT_BOOTSTRAP_SAMPLES: Final[int] = PUBLIC_BOOTSTRAP_SAMPLES
+DEFAULT_SEED: Final[int] = 7
+DEFAULT_CODE_TIMEOUT_S: Final[float] = DEFAULT_TIMEOUT_S
+DEFAULT_WORKERS: Final[int] = 8
+RunnerStage = Literal[
+    "validate", "generate", "score", "aggregate", "calibrate", "gate"
+]
 
 
 class RunnerError(RuntimeError):
@@ -42,7 +48,7 @@ class RunnerError(RuntimeError):
 
     def __init__(
         self,
-        stage: str,
+        stage: RunnerStage,
         message: str,
         *,
         model_id: str | None = None,
@@ -52,6 +58,8 @@ class RunnerError(RuntimeError):
         self.stage = stage
         self.model_id = model_id
         self.task_id = task_id
+
+    stage: RunnerStage
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -228,6 +236,15 @@ def _validate_tasks(tasks: Sequence[TaskSpec]) -> list[TaskSpec]:
     return materialized
 
 
+def _effective_workers(
+    workers: int | None, *, parallel: bool, task_count: int
+) -> int:
+    if not parallel:
+        return 1
+    requested = DEFAULT_WORKERS if workers is None else workers
+    return min(requested, task_count)
+
+
 def _validate_options(
     parallel: bool,
     workers: int | None,
@@ -241,8 +258,14 @@ def _validate_options(
     requested = DEFAULT_WORKERS if workers is None else workers
     if isinstance(requested, bool) or not isinstance(requested, int) or requested < 1:
         raise RunnerError("validate", "workers must be a positive integer")
-    if isinstance(bootstrap_samples, bool) or not isinstance(bootstrap_samples, int) or bootstrap_samples < 1:
-        raise RunnerError("validate", "bootstrap_samples must be a positive integer")
+    if (
+        isinstance(bootstrap_samples, bool)
+        or not isinstance(bootstrap_samples, int)
+        or bootstrap_samples < 1
+    ):
+        raise RunnerError(
+            "validate", "bootstrap_samples must be a positive integer"
+        )
     if isinstance(seed, bool) or not isinstance(seed, int) or seed < 0:
         raise RunnerError("validate", "seed must be a non-negative integer")
     if (
@@ -254,16 +277,14 @@ def _validate_options(
         raise RunnerError(
             "validate", "code_timeout_s must be a finite positive number"
         )
-    if not parallel:
-        return 1
-    return min(requested, task_count)
+    return _effective_workers(
+        workers, parallel=parallel, task_count=task_count
+    )
 
 
-def _score_one(
-    adapter: ModelAdapter,
-    task: TaskSpec,
-    code_timeout_s: float,
-) -> TaskResult:
+def _generate_and_time(
+    adapter: ModelAdapter, task: TaskSpec
+) -> tuple[Generation, float]:
     task_id = task["task_id"]
     prompt = render(task)
     started = time.perf_counter()
@@ -277,7 +298,6 @@ def _score_one(
             task_id=task_id,
         ) from exc
     duration_s = time.perf_counter() - started
-
     if not isinstance(generation, Generation):
         raise RunnerError(
             "generate",
@@ -285,38 +305,17 @@ def _score_one(
             model_id=adapter.model_id,
             task_id=task_id,
         )
+    return generation, duration_s
 
-    try:
-        prediction = post_process(generation.text, task["post_process"])
-    except ValueError as exc:
-        raise RunnerError(
-            "score",
-            str(exc),
-            model_id=adapter.model_id,
-            task_id=task_id,
-        ) from exc
 
+def _score_prediction(
+    generation: Generation, task: TaskSpec, code_timeout_s: float
+) -> tuple[str, float, dict[str, object]]:
+    prediction = post_process(generation.text, task["post_process"])
     metric_name = task["metric_name"]
     metric_detail: dict[str, object] = {}
     if metric_name == "code_exec":
-        if not prediction.strip():
-            result = ExecResult(
-                exit_code="error",
-                score=0.0,
-                passed=0,
-                total=len(task["targets"]),
-                detail="no code block found",
-            )
-        else:
-            try:
-                result = run_candidate(prediction, task["targets"], code_timeout_s)
-            except ValueError as exc:
-                raise RunnerError(
-                    "score",
-                    str(exc),
-                    model_id=adapter.model_id,
-                    task_id=task_id,
-                ) from exc
+        result = score_code(prediction, task["targets"], code_timeout_s)
         score = result.score
         metric_detail = {
             "exit_code": result.exit_code,
@@ -325,23 +324,32 @@ def _score_one(
             "detail": result.detail,
         }
     else:
-        try:
-            score = score_text(metric_name, prediction, task["targets"])
-        except ValueError as exc:
-            raise RunnerError(
-                "score",
-                str(exc),
-                model_id=adapter.model_id,
-                task_id=task_id,
-            ) from exc
+        score = score_text(metric_name, prediction, task["targets"])
 
     if not math.isfinite(score) or not 0.0 <= score <= 1.0:
+        raise ValueError(f"metric returned an invalid score: {score!r}")
+    return prediction, score, metric_detail
+
+
+def _score_one(
+    adapter: ModelAdapter,
+    task: TaskSpec,
+    code_timeout_s: float,
+) -> TaskResult:
+    task_id = task["task_id"]
+    generation, duration_s = _generate_and_time(adapter, task)
+    try:
+        prediction, score, metric_detail = _score_prediction(
+            generation, task, code_timeout_s
+        )
+    except ValueError as exc:
         raise RunnerError(
             "score",
-            f"metric returned an invalid score: {score!r}",
+            str(exc),
             model_id=adapter.model_id,
             task_id=task_id,
-        )
+        ) from exc
+    metric_name = task["metric_name"]
     try:
         correct = _correct_from_score(metric_name, score)
     except ValueError as exc:
@@ -368,6 +376,22 @@ def _score_one(
     )
 
 
+def _collect_futures(
+    futures: Sequence[Future[TaskResult]],
+) -> list[TaskResult]:
+    results: list[TaskResult] = []
+    first_error: BaseException | None = None
+    for future in futures:
+        try:
+            results.append(future.result())
+        except BaseException as exc:
+            if first_error is None:
+                first_error = exc
+    if first_error is not None:
+        raise first_error
+    return results
+
+
 def _run_adapter_tasks(
     adapter: ModelAdapter,
     tasks: Sequence[TaskSpec],
@@ -381,7 +405,7 @@ def _run_adapter_tasks(
         futures = [
             pool.submit(_score_one, adapter, task, code_timeout_s) for task in tasks
         ]
-        return [future.result() for future in futures]
+        return _collect_futures(futures)
 
 
 def run_eval(
@@ -432,7 +456,7 @@ def run_eval(
     ]
     try:
         leaderboard_report = build_report(
-            runs, b=bootstrap_samples, alpha=0.05, seed=seed
+            runs, b=bootstrap_samples, alpha=DEFAULT_ALPHA, seed=seed
         )
     except ValueError as exc:
         raise RunnerError("aggregate", str(exc)) from exc

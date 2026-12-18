@@ -10,14 +10,27 @@ import math
 import re
 import sys
 from collections import Counter
-from typing import Final, Sequence, TypedDict
+from typing import Final, Literal, Sequence, TypedDict
 
 TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"\w+", re.UNICODE)
+MetricName = Literal["exact_match", "accuracy", "f1", "bleu_4", "rouge_l"]
 
 
 def tokenize(text: str) -> list[str]:
     """Lowercase text and return runs of Unicode word characters."""
     return TOKEN_RE.findall(text.lower())
+
+
+def _f1_from_overlap(
+    overlap: int, prediction_size: int, reference_size: int
+) -> float:
+    if prediction_size == 0 or reference_size == 0:
+        return float(prediction_size == reference_size)
+    if overlap == 0:
+        return 0.0
+    precision = overlap / prediction_size
+    recall = overlap / reference_size
+    return 2 * precision * recall / (precision + recall)
 
 
 def exact_match(prediction: str, targets: Sequence[str]) -> float:
@@ -34,14 +47,10 @@ def f1_score(prediction: str, target: str) -> float:
     """Token-level F1 using the multiset intersection of both token lists."""
     prediction_tokens = tokenize(prediction)
     target_tokens = tokenize(target)
-    if not prediction_tokens or not target_tokens:
-        return float(prediction_tokens == target_tokens)
     overlap = sum((Counter(prediction_tokens) & Counter(target_tokens)).values())
-    if overlap == 0:
-        return 0.0
-    precision = overlap / len(prediction_tokens)
-    recall = overlap / len(target_tokens)
-    return 2 * precision * recall / (precision + recall)
+    return _f1_from_overlap(
+        overlap, len(prediction_tokens), len(target_tokens)
+    )
 
 
 def _ngram_counts(
@@ -100,14 +109,8 @@ def rouge_l(prediction: str, reference: str) -> float:
     """Token-level ROUGE-L using the symmetric LCS F1 (beta = 1)."""
     prediction_tokens = tokenize(prediction)
     reference_tokens = tokenize(reference)
-    if not prediction_tokens or not reference_tokens:
-        return float(prediction_tokens == reference_tokens)
     lcs = lcs_length(prediction_tokens, reference_tokens)
-    if lcs == 0:
-        return 0.0
-    precision = lcs / len(prediction_tokens)
-    recall = lcs / len(reference_tokens)
-    return 2 * precision * recall / (precision + recall)
+    return _f1_from_overlap(lcs, len(prediction_tokens), len(reference_tokens))
 
 
 def score(metric_name: str, prediction: str, targets: Sequence[str]) -> float:
@@ -128,7 +131,7 @@ def score(metric_name: str, prediction: str, targets: Sequence[str]) -> float:
 
 
 class ReferenceExample(TypedDict):
-    metric_name: str
+    metric_name: MetricName
     prediction: str
     targets: list[str]
     expected: float
@@ -195,8 +198,8 @@ _reference_examples: Final[tuple[ReferenceExample, ...]] = (
 )
 
 
-def _run_demo() -> None:
-    for example in _reference_examples:
+def _run_demo(examples: Sequence[ReferenceExample]) -> None:
+    for example in examples:
         actual = score(
             example["metric_name"],
             example["prediction"],
@@ -223,7 +226,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args and args != ["demo"]:
         print("usage: python main.py [demo]", file=sys.stderr)
         return 2
-    _run_demo()
+    _run_demo(_reference_examples)
     return 0
 
 

@@ -18,6 +18,8 @@ import time
 from dataclasses import dataclass
 from typing import Final, Literal, Sequence, cast
 
+from eval_runner.tasks import extract_code_block
+
 DEFAULT_TIMEOUT_S: Final[float] = 2.0
 MIN_TIMEOUT_S: Final[float] = 0.1
 MAX_TIMEOUT_S: Final[float] = 30.0
@@ -60,7 +62,7 @@ import sys
 DENIED_IMPORTS = __DENIED_IMPORTS__
 MARKER = __RESULT_MARKER__
 TARGETS = json.loads(__TARGETS_JSON__)
-DETAIL_LIMIT = 400
+DETAIL_LIMIT = __DETAIL_LIMIT__
 _ORIGINAL_STDOUT = sys.stdout
 
 
@@ -93,7 +95,7 @@ def _flush_streams():
     for stream in (sys.stdout, sys.stderr, _ORIGINAL_STDOUT):
         try:
             stream.flush()
-        except BaseException:
+        except Exception:
             pass
 
 
@@ -150,18 +152,7 @@ _emit("ok", assertions=outcomes)
 
 def extract_code(text: str) -> str:
     """Return the first fenced block, matching the task post-process rule."""
-    lines = text.splitlines()
-    opening: int | None = None
-    for index, line in enumerate(lines):
-        if line.lstrip().startswith("```"):
-            opening = index
-            break
-    if opening is None:
-        return ""
-    for index in range(opening + 1, len(lines)):
-        if lines[index].lstrip().startswith("```"):
-            return "\n".join(lines[opening + 1 : index])
-    return ""
+    return extract_code_block(text)
 
 
 def _validate_assertions(assertions: Sequence[str]) -> list[str]:
@@ -175,13 +166,14 @@ def _validate_assertions(assertions: Sequence[str]) -> list[str]:
     return normalized
 
 
-def _build_child(assertions: Sequence[str]) -> str:
+def _render_child_source(assertions: Sequence[str]) -> str:
     child = CHILD_TEMPLATE.replace("__DENIED_IMPORTS__", repr(list(DENIED_IMPORTS)))
     child = child.replace("__RESULT_MARKER__", repr(RESULT_MARKER))
+    child = child.replace("__DETAIL_LIMIT__", repr(DETAIL_LIMIT))
     return child.replace("__TARGETS_JSON__", repr(json.dumps(list(assertions))))
 
 
-def _normalize_timeout(timeout_s: float) -> float:
+def _clamp_timeout(timeout_s: float) -> float:
     try:
         requested = float(timeout_s)
     except (TypeError, ValueError) as exc:
@@ -191,7 +183,7 @@ def _normalize_timeout(timeout_s: float) -> float:
     return min(MAX_TIMEOUT_S, max(MIN_TIMEOUT_S, requested))
 
 
-def _failure(exit_code: ExitCode, total: int, detail: str) -> ExecResult:
+def _failed_exec_result(exit_code: ExitCode, total: int, detail: str) -> ExecResult:
     return ExecResult(
         exit_code=exit_code,
         score=0.0,
@@ -248,30 +240,30 @@ def _result_from_envelope(payload: dict[str, object], assertions: Sequence[str])
     status = payload.get("status")
     error = payload.get("error")
     if status not in ("ok", "syntax_error", "error"):
-        return _failure("error", total, "malformed result envelope")
+        return _failed_exec_result("error", total, "malformed result envelope")
     if error is not None and not isinstance(error, str):
-        return _failure("error", total, "malformed result envelope")
+        return _failed_exec_result("error", total, "malformed result envelope")
 
     if status == "syntax_error":
         detail = error if isinstance(error, str) and error else "syntax error"
-        return _failure("syntax_error", total, detail)
+        return _failed_exec_result("syntax_error", total, detail)
     if status == "error":
         detail = error if isinstance(error, str) and error else "candidate error"
-        return _failure("error", total, detail)
+        return _failed_exec_result("error", total, detail)
 
     raw_assertions = payload.get("assertions")
     if not isinstance(raw_assertions, list) or len(raw_assertions) != total:
-        return _failure("error", total, "malformed result envelope")
+        return _failed_exec_result("error", total, "malformed result envelope")
 
     passed = 0
     failures = 0
     for item in raw_assertions:
         if not isinstance(item, dict):
-            return _failure("error", total, "malformed result envelope")
+            return _failed_exec_result("error", total, "malformed result envelope")
         item_passed = item.get("passed")
         item_detail = item.get("detail")
         if not isinstance(item_passed, bool) or not isinstance(item_detail, str):
-            return _failure("error", total, "malformed result envelope")
+            return _failed_exec_result("error", total, "malformed result envelope")
         if item_passed:
             passed += 1
         else:
@@ -294,20 +286,98 @@ def _result_from_envelope(payload: dict[str, object], assertions: Sequence[str])
     )
 
 
-def run_candidate(
-    code: str,
-    assertions: Sequence[str],
-    timeout_s: float = DEFAULT_TIMEOUT_S,
+def _write_candidate_source(
+    proc: subprocess.Popen[bytes], payload: bytes
+) -> str | None:
+    assert proc.stdin is not None
+    try:
+        data = payload
+        while data:
+            written = proc.stdin.write(data)
+            if not written:
+                break
+            data = data[written:]
+    except BrokenPipeError:
+        pass
+    except OSError as exc:
+        return f"could not send candidate: {exc}"
+    finally:
+        try:
+            proc.stdin.close()
+        except OSError:
+            pass
+    return None
+
+
+def _collect_process_output(
+    proc: subprocess.Popen[bytes],
+    selector: selectors.BaseSelector,
+    deadline: float,
+    timeout_s: float,
+    total: int,
+) -> tuple[bytes, ExecResult | None]:
+    assert proc.stdout is not None
+    selector.register(proc.stdout, selectors.EVENT_READ)
+    chunks: list[bytes] = []
+    size = 0
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return b"", _kill_for_timeout(proc, proc.pid, timeout_s, total)
+        if not selector.select(remaining):
+            continue
+        chunk = os.read(proc.stdout.fileno(), 65536)
+        if not chunk:
+            break
+        size += len(chunk)
+        if size > OUTPUT_CAP_BYTES:
+            _kill_process(proc, proc.pid)
+            return b"", _failed_exec_result("error", total, "output overflow")
+        chunks.append(chunk)
+    return b"".join(chunks), None
+
+
+def _kill_for_timeout(
+    proc: subprocess.Popen[bytes], pgid: int, timeout_s: float, total: int
 ) -> ExecResult:
-    """Execute candidate code in a fresh interpreter and score its assertions."""
-    normalized = _validate_assertions(assertions)
-    total = len(normalized)
-    timeout = _normalize_timeout(timeout_s)
-    child = _build_child(normalized)
+    _kill_process(proc, pgid)
+    return _failed_exec_result(
+        "timeout", total, f"timeout after {timeout_s:.1f}s"
+    )
+
+
+def _result_from_runner_exit(
+    returncode: int, output: bytes, assertions: Sequence[str]
+) -> ExecResult:
+    total = len(assertions)
+    text = output.decode("utf-8", errors="replace")
+    if returncode != 0:
+        tail = text[-300:].strip()
+        detail = f"runner exited with status {returncode}"
+        if tail:
+            detail = f"{detail}: {tail}"
+        return _failed_exec_result("error", total, detail)
+
+    payload = _parse_envelope(text)
+    if payload is None:
+        if RESULT_MARKER not in text:
+            return _failed_exec_result("error", total, "missing result envelope")
+        return _failed_exec_result("error", total, "malformed result envelope")
+    return _result_from_envelope(payload, assertions)
+
+
+def _execute_candidate(
+    code: str,
+    normalized_assertions: Sequence[str],
+    timeout_s: float,
+) -> ExecResult:
+    total = len(normalized_assertions)
+    timeout = _clamp_timeout(timeout_s)
+    child = _render_child_source(normalized_assertions)
     try:
         payload_bytes = code.encode("utf-8")
     except UnicodeEncodeError as exc:
-        return _failure(
+        return _failed_exec_result(
             "error", total, f"candidate code is not UTF-8 encodable: {exc}"
         )
 
@@ -321,7 +391,7 @@ def run_candidate(
             start_new_session=os.name == "posix",
         )
     except OSError as exc:
-        return _failure("error", total, f"could not run candidate: {exc}")
+        return _failed_exec_result("error", total, f"could not run candidate: {exc}")
     assert proc.stdin is not None
     assert proc.stdout is not None
     pgid = proc.pid
@@ -330,72 +400,60 @@ def run_candidate(
     completed = False
 
     try:
-        try:
-            data = payload_bytes
-            while data:
-                written = proc.stdin.write(data)
-                if not written:
-                    break
-                data = data[written:]
-        except OSError:
-            pass
-        finally:
-            try:
-                proc.stdin.close()
-            except OSError:
-                pass
+        send_error = _write_candidate_source(proc, payload_bytes)
+        if send_error is not None:
+            return _failed_exec_result("error", total, send_error)
 
-        selector.register(proc.stdout, selectors.EVENT_READ)
-        chunks: list[bytes] = []
-        size = 0
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                _kill_process(proc, pgid)
-                return _failure(
-                    "timeout", total, f"timeout after {timeout:.1f}s"
-                )
-            if not selector.select(remaining):
-                continue
-            chunk = os.read(proc.stdout.fileno(), 65536)
-            if not chunk:
-                break
-            size += len(chunk)
-            if size > OUTPUT_CAP_BYTES:
-                _kill_process(proc, pgid)
-                return _failure("error", total, "output overflow")
-            chunks.append(chunk)
+        output, failure = _collect_process_output(
+            proc, selector, deadline, timeout, total
+        )
+        if failure is not None:
+            return failure
 
         wait_remaining = deadline - time.monotonic()
         try:
             proc.wait(timeout=max(wait_remaining, 0.01))
         except subprocess.TimeoutExpired:
-            _kill_process(proc, pgid)
-            return _failure("timeout", total, f"timeout after {timeout:.1f}s")
+            return _kill_for_timeout(proc, pgid, timeout, total)
         completed = True
 
-        text = b"".join(chunks).decode("utf-8", errors="replace")
-        if proc.returncode != 0:
-            tail = text[-300:].strip()
-            detail = f"runner exited with status {proc.returncode}"
-            if tail:
-                detail = f"{detail}: {tail}"
-            return _failure("error", total, detail)
-
-        payload = _parse_envelope(text)
-        if payload is None:
-            if RESULT_MARKER not in text:
-                return _failure("error", total, "missing result envelope")
-            return _failure("error", total, "malformed result envelope")
-        return _result_from_envelope(payload, normalized)
+        assert proc.returncode is not None
+        return _result_from_runner_exit(
+            proc.returncode, output, normalized_assertions
+        )
     finally:
         selector.close()
-        try:
-            proc.stdout.close()
-        except OSError:
-            pass
+        if proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
         if not completed:
             _kill_process(proc, pgid)
+
+
+def run_candidate(
+    code: str,
+    assertions: Sequence[str],
+    timeout_s: float = DEFAULT_TIMEOUT_S,
+) -> ExecResult:
+    """Execute candidate code in a fresh interpreter and score its assertions."""
+    normalized = _validate_assertions(assertions)
+    return _execute_candidate(code, normalized, timeout_s)
+
+
+def score_code(
+    code: str,
+    assertions: Sequence[str],
+    timeout_s: float = DEFAULT_TIMEOUT_S,
+) -> ExecResult:
+    """Score already-extracted code, rejecting an empty prediction."""
+    normalized = _validate_assertions(assertions)
+    if not code.strip():
+        return _failed_exec_result(
+            "error", len(normalized), "no code block found"
+        )
+    return _execute_candidate(code, normalized, timeout_s)
 
 
 def score_code_exec(
@@ -407,5 +465,5 @@ def score_code_exec(
     normalized = _validate_assertions(assertions)
     code = extract_code(generation)
     if not code.strip():
-        return _failure("error", len(normalized), "no code block found")
-    return run_candidate(code, normalized, timeout_s)
+        return _failed_exec_result("error", len(normalized), "no code block found")
+    return _execute_candidate(code, normalized, timeout_s)

@@ -119,13 +119,13 @@ def _validate_seed(seed: int | None) -> int | None:
     return int(value)
 
 
-def _validate_bootstrap(b: int, alpha: float) -> float:
+def _validate_bootstrap_samples(b: int) -> int:
     if isinstance(b, bool) or not isinstance(b, int) or b < 1:
         raise ValueError("b must be a positive integer")
-    return _validate_alpha(alpha)
+    return b
 
 
-def _score_vector(values: Sequence[float], name: str) -> list[float]:
+def _normalized_score_vector(values: Sequence[float], name: str) -> list[float]:
     materialized: list[float] = []
     for value in values:
         if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -154,11 +154,15 @@ def _percentile(sorted_values: Sequence[float], q: float) -> float:
 def _bootstrap_interval(
     values: Sequence[float], b: int, alpha: float, seed: int | None
 ) -> tuple[float, float]:
-    alpha_value = _validate_bootstrap(b, alpha)
+    b_value = _validate_bootstrap_samples(b)
+    alpha_value = _validate_alpha(alpha)
     seed_value = _validate_seed(seed)
     rng = random.Random(seed_value)
     n = len(values)
-    means = [sum(values[rng.randrange(n)] for _ in range(n)) / n for _ in range(b)]
+    means = [
+        sum(values[rng.randrange(n)] for _ in range(n)) / n
+        for _ in range(b_value)
+    ]
     means.sort()
     return _percentile(means, alpha_value / 2.0), _percentile(
         means, 1.0 - alpha_value / 2.0
@@ -172,7 +176,7 @@ def bootstrap_mean_ci(
     seed: int | None = None,
 ) -> tuple[float, float]:
     """Percentile bootstrap CI for the mean of per-task scores."""
-    values = _score_vector(scores, "scores")
+    values = _normalized_score_vector(scores, "scores")
     return _bootstrap_interval(values, b, alpha, seed)
 
 
@@ -184,15 +188,15 @@ def bootstrap_pairwise_diff(
     seed: int | None = None,
 ) -> tuple[float, float]:
     """Percentile bootstrap CI for the paired mean difference A - B."""
-    a_values = _score_vector(scores_a, "scores_a")
-    b_values = _score_vector(scores_b, "scores_b")
+    a_values = _normalized_score_vector(scores_a, "scores_a")
+    b_values = _normalized_score_vector(scores_b, "scores_b")
     if len(a_values) != len(b_values):
         raise ValueError("scores_a and scores_b must have the same number of values")
     differences = [a - b for a, b in zip(a_values, b_values, strict=True)]
     return _bootstrap_interval(differences, b, alpha, seed)
 
 
-def _validated_runs(runs: Sequence[EvalRun]) -> list[EvalRun]:
+def _normalized_runs(runs: Sequence[EvalRun]) -> list[EvalRun]:
     materialized = list(runs)
     normalized: list[EvalRun] = []
     seen: set[tuple[str, str]] = set()
@@ -278,19 +282,34 @@ def win_rate(
     return wins / total if total else 0.0
 
 
-def aggregate(
-    runs: Sequence[EvalRun],
-    b: int = PUBLIC_BOOTSTRAP_SAMPLES,
-    alpha: float = DEFAULT_ALPHA,
-    seed: int | None = None,
+def _category_means(task_map: Mapping[str, EvalRun]) -> dict[str, float]:
+    category_scores: dict[str, list[float]] = {}
+    for task_id in sorted(task_map):
+        category = task_map[task_id].category
+        if category:
+            category_scores.setdefault(category, []).append(
+                task_map[task_id].score
+            )
+    return {
+        name: sum(values) / len(values)
+        for name, values in sorted(category_scores.items())
+    }
+
+
+def _ordered_model_ids(
+    by_model: Mapping[str, Mapping[str, EvalRun]],
+    means: Mapping[str, float],
+) -> list[str]:
+    return sorted(by_model, key=lambda model_id: (-means[model_id], model_id))
+
+
+def _aggregate_normalized(
+    by_task: Mapping[str, Sequence[EvalRun]],
+    by_model: Mapping[str, Mapping[str, EvalRun]],
+    b: int,
+    alpha: float,
+    seed: int | None,
 ) -> list[LeaderboardRow]:
-    """Aggregate runs into rows sorted by mean score, then model id."""
-    checked = _validated_runs(runs)
-    alpha_value = _validate_bootstrap(b, alpha)
-    seed_value = _validate_seed(seed)
-    if not checked:
-        return []
-    by_task, by_model = _group_runs(checked)
     all_models = frozenset(by_model)
     rows: list[LeaderboardRow] = []
     for model_id in sorted(by_model):
@@ -298,17 +317,8 @@ def aggregate(
         scores = _ordered_scores(task_map)
         mean_score = sum(scores) / len(scores)
         mean_ci_lo, mean_ci_hi = bootstrap_mean_ci(
-            scores, b=b, alpha=alpha_value, seed=seed_value
+            scores, b=b, alpha=alpha, seed=seed
         )
-        category_scores: dict[str, list[float]] = {}
-        for task_id in sorted(task_map):
-            category = task_map[task_id].category
-            if category:
-                category_scores.setdefault(category, []).append(task_map[task_id].score)
-        categories = {
-            name: sum(values) / len(values)
-            for name, values in sorted(category_scores.items())
-        }
         rows.append(
             LeaderboardRow(
                 model_id=model_id,
@@ -317,31 +327,39 @@ def aggregate(
                 mean_ci_hi=mean_ci_hi,
                 win_rate=win_rate(model_id, by_task, all_models),
                 tasks_completed=len(task_map),
-                categories=categories,
+                categories=_category_means(task_map),
             )
         )
     rows.sort(key=lambda row: (-row.mean_score, row.model_id))
     return rows
 
 
-def pairwise_diffs(
+def aggregate(
     runs: Sequence[EvalRun],
     b: int = PUBLIC_BOOTSTRAP_SAMPLES,
     alpha: float = DEFAULT_ALPHA,
     seed: int | None = None,
-) -> list[PairwiseDiff]:
-    """Paired differences on shared tasks, in leaderboard order."""
-    checked = _validated_runs(runs)
-    alpha_value = _validate_bootstrap(b, alpha)
+) -> list[LeaderboardRow]:
+    """Aggregate runs into rows sorted by mean score, then model id."""
+    checked = _normalized_runs(runs)
+    b_value = _validate_bootstrap_samples(b)
+    alpha_value = _validate_alpha(alpha)
     seed_value = _validate_seed(seed)
     if not checked:
         return []
-    _, by_model = _group_runs(checked)
-    means = {
-        model_id: sum(_ordered_scores(task_map)) / len(task_map)
-        for model_id, task_map in by_model.items()
-    }
-    order = sorted(by_model, key=lambda model_id: (-means[model_id], model_id))
+    by_task, by_model = _group_runs(checked)
+    return _aggregate_normalized(
+        by_task, by_model, b_value, alpha_value, seed_value
+    )
+
+
+def _pairwise_normalized(
+    by_model: Mapping[str, Mapping[str, EvalRun]],
+    order: Sequence[str],
+    b: int,
+    alpha: float,
+    seed: int | None,
+) -> list[PairwiseDiff]:
     pairs: list[PairwiseDiff] = []
     for index, model_a in enumerate(order):
         tasks_a = by_model[model_a]
@@ -350,10 +368,11 @@ def pairwise_diffs(
             shared = sorted(set(tasks_a) & set(tasks_b))
             if len(shared) < 2:
                 continue
-            differences = [tasks_a[task_id].score - tasks_b[task_id].score for task_id in shared]
-            ci_lo, ci_hi = _bootstrap_interval(
-                differences, b, alpha_value, seed_value
-            )
+            differences = [
+                tasks_a[task_id].score - tasks_b[task_id].score
+                for task_id in shared
+            ]
+            ci_lo, ci_hi = _bootstrap_interval(differences, b, alpha, seed)
             pairs.append(
                 PairwiseDiff(
                     model_a=model_a,
@@ -368,6 +387,30 @@ def pairwise_diffs(
     return pairs
 
 
+def pairwise_diffs(
+    runs: Sequence[EvalRun],
+    b: int = PUBLIC_BOOTSTRAP_SAMPLES,
+    alpha: float = DEFAULT_ALPHA,
+    seed: int | None = None,
+) -> list[PairwiseDiff]:
+    """Paired differences on shared tasks, in leaderboard order."""
+    checked = _normalized_runs(runs)
+    b_value = _validate_bootstrap_samples(b)
+    alpha_value = _validate_alpha(alpha)
+    seed_value = _validate_seed(seed)
+    if not checked:
+        return []
+    _, by_model = _group_runs(checked)
+    means = {
+        model_id: sum(_ordered_scores(task_map)) / len(task_map)
+        for model_id, task_map in by_model.items()
+    }
+    order = _ordered_model_ids(by_model, means)
+    return _pairwise_normalized(
+        by_model, order, b_value, alpha_value, seed_value
+    )
+
+
 def build_report(
     runs: Sequence[EvalRun],
     b: int = PUBLIC_BOOTSTRAP_SAMPLES,
@@ -376,10 +419,26 @@ def build_report(
 ) -> LeaderboardReport:
     """Build leaderboard rows, pairwise comparisons, and their settings."""
     materialized = list(runs)
-    alpha_value = _validate_bootstrap(b, alpha)
+    b_value = _validate_bootstrap_samples(b)
+    alpha_value = _validate_alpha(alpha)
     seed_value = _validate_seed(seed)
-    rows = aggregate(materialized, b=b, alpha=alpha_value, seed=seed_value)
-    pairs = pairwise_diffs(materialized, b=b, alpha=alpha_value, seed=seed_value)
+    checked = _normalized_runs(materialized)
+    if checked:
+        by_task, by_model = _group_runs(checked)
+        means = {
+            model_id: sum(_ordered_scores(task_map)) / len(task_map)
+            for model_id, task_map in by_model.items()
+        }
+        order = _ordered_model_ids(by_model, means)
+        rows = _aggregate_normalized(
+            by_task, by_model, b_value, alpha_value, seed_value
+        )
+        pairs = _pairwise_normalized(
+            by_model, order, b_value, alpha_value, seed_value
+        )
+    else:
+        rows = []
+        pairs = []
     return LeaderboardReport(
         rows=tuple(rows),
         pairwise=tuple(pairs),

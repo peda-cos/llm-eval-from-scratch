@@ -82,8 +82,8 @@ class LeaderboardReport:
             "alpha": float(self.alpha),
             "bootstrap_samples": int(self.b),
             "seed": self.seed,
-            "models": [_model_dict(row) for row in self.rows],
-            "pairwise": [_pair_dict(pair) for pair in self.pairwise],
+            "models": [_row_payload(row) for row in self.rows],
+            "pairwise": [_pairwise_payload(pair) for pair in self.pairwise],
         }
 
     def to_json(self) -> str:
@@ -93,7 +93,7 @@ class LeaderboardReport:
         )
 
 
-def _model_dict(row: LeaderboardRow) -> dict[str, object]:
+def _row_payload(row: LeaderboardRow) -> dict[str, object]:
     payload: dict[str, object] = {
         "model_id": row.model_id,
         "mean_score": float(row.mean_score),
@@ -109,7 +109,7 @@ def _model_dict(row: LeaderboardRow) -> dict[str, object]:
     return payload
 
 
-def _pair_dict(pair: PairwiseDiff) -> dict[str, object]:
+def _pairwise_payload(pair: PairwiseDiff) -> dict[str, object]:
     return {
         "model_a": pair.model_a,
         "model_b": pair.model_b,
@@ -147,14 +147,14 @@ def _validate_seed(seed: int | None) -> int | None:
     return int(value)
 
 
-def _validate_bootstrap(b: int, alpha: float) -> float:
-    """Validate bootstrap settings and return the normalized alpha."""
+def _validate_bootstrap_samples(b: int) -> int:
+    """Validate the bootstrap sample count."""
     if isinstance(b, bool) or not isinstance(b, int) or b < 1:
         raise ValueError("b must be a positive integer")
-    return _validate_alpha(alpha)
+    return b
 
 
-def _score_vector(values: ArrayLike, name: str) -> FloatArray:
+def _normalized_score_vector(values: ArrayLike, name: str) -> FloatArray:
     """Convert a one-dimensional numeric score sequence to float64 values."""
     raw = np.asarray(values)
     if raw.ndim != 1:
@@ -183,9 +183,10 @@ def _percentile_interval(
     values: FloatArray, b: int, alpha: float, seed: int | None
 ) -> tuple[float, float]:
     """Return the alpha percentile bootstrap interval for the mean."""
-    alpha_value = _validate_bootstrap(b, alpha)
+    b_value = _validate_bootstrap_samples(b)
+    alpha_value = _validate_alpha(alpha)
     seed_value = _validate_seed(seed)
-    bootstrap_means = _bootstrap_means(values, b, seed_value)
+    bootstrap_means = _bootstrap_means(values, b_value, seed_value)
     lo, hi = np.quantile(
         bootstrap_means,
         [alpha_value / 2.0, 1.0 - alpha_value / 2.0],
@@ -205,7 +206,7 @@ def bootstrap_mean_ci(
     Tasks are the resampling unit. ``b`` defaults to 1000 here; the public
     aggregators default to 500 so the demo and tests stay quick.
     """
-    values = _score_vector(scores, "scores")
+    values = _normalized_score_vector(scores, "scores")
     return _percentile_interval(values, b, alpha, seed)
 
 
@@ -221,14 +222,38 @@ def bootstrap_pairwise_diff(
     The two score arrays must describe the same tasks, in the same order. The
     bootstrap resamples their differences, preserving the pairing.
     """
-    a = _score_vector(scores_a, "scores_a")
-    b_scores = _score_vector(scores_b, "scores_b")
+    a = _normalized_score_vector(scores_a, "scores_a")
+    b_scores = _normalized_score_vector(scores_b, "scores_b")
     if a.size != b_scores.size:
         raise ValueError("scores_a and scores_b must have the same number of values")
     return _percentile_interval(a - b_scores, b, alpha, seed)
 
 
-def _validated_runs(runs: Sequence[EvalRun]) -> list[EvalRun]:
+def _validated_score(value: object) -> float:
+    try:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise TypeError
+        score = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("score must be a finite number in [0, 1]") from exc
+    if not math.isfinite(score) or not 0.0 <= score <= 1.0:
+        raise ValueError(f"score must be finite and in [0, 1], got {value!r}")
+    return score
+
+
+def _validated_weight(value: object) -> float:
+    try:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise TypeError
+        weight = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("weight must be a finite positive number") from exc
+    if not math.isfinite(weight) or weight <= 0.0:
+        raise ValueError("weight must be a finite positive number")
+    return weight
+
+
+def _normalized_runs(runs: Sequence[EvalRun]) -> list[EvalRun]:
     """Validate every run and return normalized copies."""
     materialized = list(runs)
     normalized: list[EvalRun] = []
@@ -245,24 +270,8 @@ def _validated_runs(runs: Sequence[EvalRun]) -> list[EvalRun]:
                 raise ValueError(f"{label} must not be empty")
         if not isinstance(run.category, str):
             raise ValueError("category must be a string")
-        try:
-            if isinstance(run.score, bool) or not isinstance(run.score, (int, float)):
-                raise TypeError
-            score = float(run.score)
-        except (TypeError, ValueError) as exc:
-            raise ValueError("score must be a finite number in [0, 1]") from exc
-        if not math.isfinite(score) or not 0.0 <= score <= 1.0:
-            raise ValueError(
-                f"score must be finite and in [0, 1], got {run.score!r}"
-            )
-        try:
-            if isinstance(run.weight, bool) or not isinstance(run.weight, (int, float)):
-                raise TypeError
-            weight = float(run.weight)
-        except (TypeError, ValueError) as exc:
-            raise ValueError("weight must be a finite positive number") from exc
-        if not math.isfinite(weight) or weight <= 0.0:
-            raise ValueError("weight must be a finite positive number")
+        score = _validated_score(run.score)
+        weight = _validated_weight(run.weight)
         key = (run.model_id, run.task_id)
         if key in seen:
             raise ValueError(
@@ -328,23 +337,34 @@ def win_rate(
     return wins / total if total else 0.0
 
 
-def aggregate(
-    runs: Sequence[EvalRun],
-    b: int = PUBLIC_BOOTSTRAP_SAMPLES,
-    alpha: float = 0.05,
-    seed: int | None = None,
-) -> list[LeaderboardRow]:
-    """Aggregate runs into rows sorted by mean score, then model id.
+def _category_means(task_map: Mapping[str, EvalRun]) -> dict[str, float]:
+    category_scores: dict[str, list[float]] = {}
+    for task_id in sorted(task_map):
+        category = task_map[task_id].category
+        if category:
+            category_scores.setdefault(category, []).append(
+                task_map[task_id].score
+            )
+    return {
+        name: float(np.mean(values))
+        for name, values in sorted(category_scores.items())
+    }
 
-    Every completed task counts once; ``EvalRun.weight`` is validated but
-    deliberately ignored. The per-model CI resamples that model's tasks.
-    """
-    checked = _validated_runs(runs)
-    alpha_value = _validate_bootstrap(b, alpha)
-    seed_value = _validate_seed(seed)
-    if not checked:
-        return []
-    by_task, by_model = _group_runs(checked)
+
+def _ordered_model_ids(
+    by_model: Mapping[str, Mapping[str, EvalRun]],
+    means: Mapping[str, float],
+) -> list[str]:
+    return sorted(by_model, key=lambda model_id: (-means[model_id], model_id))
+
+
+def _aggregate_normalized(
+    by_task: Mapping[str, Sequence[EvalRun]],
+    by_model: Mapping[str, Mapping[str, EvalRun]],
+    b: int,
+    alpha: float,
+    seed: int | None,
+) -> list[LeaderboardRow]:
     all_models = frozenset(by_model)
     rows: list[LeaderboardRow] = []
     for model_id in sorted(by_model):
@@ -352,19 +372,8 @@ def aggregate(
         scores = _ordered_scores(task_map)
         mean_score = float(scores.mean())
         mean_ci_lo, mean_ci_hi = bootstrap_mean_ci(
-            scores, b=b, alpha=alpha_value, seed=seed_value
+            scores, b=b, alpha=alpha, seed=seed
         )
-        category_scores: dict[str, list[float]] = {}
-        for task_id in sorted(task_map):
-            category = task_map[task_id].category
-            if category:
-                category_scores.setdefault(category, []).append(
-                    task_map[task_id].score
-                )
-        categories = {
-            name: float(np.mean(values))
-            for name, values in sorted(category_scores.items())
-        }
         rows.append(
             LeaderboardRow(
                 model_id=model_id,
@@ -373,36 +382,20 @@ def aggregate(
                 mean_ci_hi=mean_ci_hi,
                 win_rate=win_rate(model_id, by_task, all_models),
                 tasks_completed=len(task_map),
-                categories=categories,
+                categories=_category_means(task_map),
             )
         )
     rows.sort(key=lambda row: (-row.mean_score, row.model_id))
     return rows
 
 
-def pairwise_diffs(
-    runs: Sequence[EvalRun],
-    b: int = PUBLIC_BOOTSTRAP_SAMPLES,
-    alpha: float = 0.05,
-    seed: int | None = None,
+def _pairwise_normalized(
+    by_model: Mapping[str, Mapping[str, EvalRun]],
+    order: Sequence[str],
+    b: int,
+    alpha: float,
+    seed: int | None,
 ) -> list[PairwiseDiff]:
-    """Paired pairwise differences in leaderboard order.
-
-    Models are compared only on shared tasks. Pairs with fewer than two shared
-    tasks are omitted: a one-task bootstrap has a zero-width interval and would
-    overstate certainty. Intervals are marginal per comparison.
-    """
-    checked = _validated_runs(runs)
-    alpha_value = _validate_bootstrap(b, alpha)
-    seed_value = _validate_seed(seed)
-    if not checked:
-        return []
-    _, by_model = _group_runs(checked)
-    means = {
-        model_id: float(_ordered_scores(task_map).mean())
-        for model_id, task_map in by_model.items()
-    }
-    order = sorted(by_model, key=lambda model_id: (-means[model_id], model_id))
     pairs: list[PairwiseDiff] = []
     for index, model_a in enumerate(order):
         tasks_a = by_model[model_a]
@@ -419,7 +412,7 @@ def pairwise_diffs(
                 dtype=np.float64,
             )
             ci_lo, ci_hi = _percentile_interval(
-                differences, b, alpha_value, seed_value
+                differences, b, alpha, seed
             )
             pairs.append(
                 PairwiseDiff(
@@ -435,6 +428,58 @@ def pairwise_diffs(
     return pairs
 
 
+def aggregate(
+    runs: Sequence[EvalRun],
+    b: int = PUBLIC_BOOTSTRAP_SAMPLES,
+    alpha: float = 0.05,
+    seed: int | None = None,
+) -> list[LeaderboardRow]:
+    """Aggregate runs into rows sorted by mean score, then model id.
+
+    Every completed task counts once; ``EvalRun.weight`` is validated but
+    deliberately ignored. The per-model CI resamples that model's tasks.
+    """
+    checked = _normalized_runs(runs)
+    b_value = _validate_bootstrap_samples(b)
+    alpha_value = _validate_alpha(alpha)
+    seed_value = _validate_seed(seed)
+    if not checked:
+        return []
+    by_task, by_model = _group_runs(checked)
+    return _aggregate_normalized(
+        by_task, by_model, b_value, alpha_value, seed_value
+    )
+
+
+def pairwise_diffs(
+    runs: Sequence[EvalRun],
+    b: int = PUBLIC_BOOTSTRAP_SAMPLES,
+    alpha: float = 0.05,
+    seed: int | None = None,
+) -> list[PairwiseDiff]:
+    """Paired pairwise differences in leaderboard order.
+
+    Models are compared only on shared tasks. Pairs with fewer than two shared
+    tasks are omitted: a one-task bootstrap has a zero-width interval and would
+    overstate certainty. Intervals are marginal per comparison.
+    """
+    checked = _normalized_runs(runs)
+    b_value = _validate_bootstrap_samples(b)
+    alpha_value = _validate_alpha(alpha)
+    seed_value = _validate_seed(seed)
+    if not checked:
+        return []
+    _, by_model = _group_runs(checked)
+    means = {
+        model_id: float(_ordered_scores(task_map).mean())
+        for model_id, task_map in by_model.items()
+    }
+    order = _ordered_model_ids(by_model, means)
+    return _pairwise_normalized(
+        by_model, order, b_value, alpha_value, seed_value
+    )
+
+
 def build_report(
     runs: Sequence[EvalRun],
     b: int = PUBLIC_BOOTSTRAP_SAMPLES,
@@ -443,10 +488,26 @@ def build_report(
 ) -> LeaderboardReport:
     """Build the rows, pairwise comparisons, and settings for one report."""
     materialized = list(runs)
-    alpha_value = _validate_bootstrap(b, alpha)
+    b_value = _validate_bootstrap_samples(b)
+    alpha_value = _validate_alpha(alpha)
     seed_value = _validate_seed(seed)
-    rows = aggregate(materialized, b=b, alpha=alpha_value, seed=seed_value)
-    pairs = pairwise_diffs(materialized, b=b, alpha=alpha_value, seed=seed_value)
+    checked = _normalized_runs(materialized)
+    if checked:
+        by_task, by_model = _group_runs(checked)
+        means = {
+            model_id: float(_ordered_scores(task_map).mean())
+            for model_id, task_map in by_model.items()
+        }
+        order = _ordered_model_ids(by_model, means)
+        rows = _aggregate_normalized(
+            by_task, by_model, b_value, alpha_value, seed_value
+        )
+        pairs = _pairwise_normalized(
+            by_model, order, b_value, alpha_value, seed_value
+        )
+    else:
+        rows = []
+        pairs = []
     return LeaderboardReport(
         rows=tuple(rows),
         pairwise=tuple(pairs),

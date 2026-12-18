@@ -18,7 +18,7 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Final, Literal, Sequence, cast
+from typing import Callable, Final, Literal, NoReturn, Sequence, TypeGuard, get_args
 
 DEFAULT_TIMEOUT_S: Final = 3.0
 MIN_TIMEOUT_S: Final = 0.1
@@ -45,9 +45,11 @@ DENIED_IMPORTS: Final[tuple[str, ...]] = (
 )
 
 ExitCode = Literal["pass", "assertion_fail", "syntax_error", "timeout", "error"]
-EXIT_CODES: Final[frozenset[str]] = frozenset(
-    {"pass", "assertion_fail", "syntax_error", "timeout", "error"}
-)
+EXIT_CODES: Final[frozenset[str]] = frozenset(get_args(ExitCode))
+
+
+def _is_exit_code(value: object) -> TypeGuard[ExitCode]:
+    return isinstance(value, str) and value in EXIT_CODES
 
 
 @dataclass(frozen=True, slots=True)
@@ -107,7 +109,7 @@ def extract_code(text: str) -> str:
 
 # The child script is passed to a fresh interpreter with ``-c``. The three
 # placeholders are replaced with Python literals before spawning; the order in
-# ``_build_runner`` prevents inserted target text from being rescanned.
+# ``_render_child_source`` prevents inserted target text from being rescanned.
 RUNNER_TEMPLATE: Final = r'''
 import builtins
 import importlib.abc
@@ -118,7 +120,7 @@ import sys
 DENIED_IMPORTS = __DENIED_IMPORTS__
 MARKER = __RESULT_MARKER__
 TARGETS = json.loads(__TARGETS_JSON__)
-DETAIL_LIMIT = 400
+DETAIL_LIMIT = __DETAIL_LIMIT__
 _ORIGINAL_STDOUT = sys.stdout
 
 
@@ -151,11 +153,11 @@ def _flush_streams():
     for stream in (sys.stdout, sys.stderr, _ORIGINAL_STDOUT):
         try:
             stream.flush()
-        except BaseException:
+        except Exception:
             pass
 
 
-def _emit(status, assertions=None, error=None):
+def _emit_envelope_and_exit(status, assertions=None, error=None):
     _flush_streams()
     envelope = {
         "status": status,
@@ -175,23 +177,23 @@ os.system = _denied_system
 try:
     source = sys.stdin.buffer.read().decode("utf-8")
 except BaseException as exc:
-    _emit("error", error=_short_exception(exc))
+    _emit_envelope_and_exit("error", error=_short_exception(exc))
 
 namespace = {"__name__": "__candidate__", "__builtins__": builtins}
 
 try:
     compiled = compile(source, "<candidate>", "exec")
 except SyntaxError as exc:
-    _emit("syntax_error", error=_short_exception(exc))
+    _emit_envelope_and_exit("syntax_error", error=_short_exception(exc))
 except BaseException as exc:
-    _emit("error", error=_short_exception(exc))
+    _emit_envelope_and_exit("error", error=_short_exception(exc))
 
 try:
     exec(compiled, namespace)
 except SyntaxError as exc:
-    _emit("syntax_error", error=_short_exception(exc))
+    _emit_envelope_and_exit("syntax_error", error=_short_exception(exc))
 except BaseException as exc:
-    _emit("error", error=_short_exception(exc))
+    _emit_envelope_and_exit("error", error=_short_exception(exc))
 
 outcomes = []
 for index, assertion in enumerate(TARGETS):
@@ -202,7 +204,7 @@ for index, assertion in enumerate(TARGETS):
     else:
         outcomes.append({"passed": True, "detail": ""})
 
-_emit("ok", assertions=outcomes)
+_emit_envelope_and_exit("ok", assertions=outcomes)
 '''
 
 
@@ -217,17 +219,18 @@ def _validate_targets(targets: Sequence[str]) -> list[str]:
     return normalized
 
 
-def _build_runner(targets: Sequence[str]) -> str:
+def _render_child_source(targets: Sequence[str]) -> str:
     runner = RUNNER_TEMPLATE.replace(
         "__DENIED_IMPORTS__", repr(list(DENIED_IMPORTS))
     )
     runner = runner.replace("__RESULT_MARKER__", repr(RESULT_MARKER))
+    runner = runner.replace("__DETAIL_LIMIT__", repr(DETAIL_LIMIT))
     return runner.replace(
         "__TARGETS_JSON__", repr(json.dumps(list(targets)))
     )
 
 
-def _normalize_timeout(timeout_s: float) -> float:
+def _clamp_timeout(timeout_s: float) -> float:
     try:
         requested = float(timeout_s)
     except (TypeError, ValueError) as exc:
@@ -237,7 +240,7 @@ def _normalize_timeout(timeout_s: float) -> float:
     return min(MAX_TIMEOUT_S, max(MIN_TIMEOUT_S, requested))
 
 
-def _failure(exit_code: ExitCode, total: int, detail: str) -> ExecResult:
+def _failed_result(exit_code: ExitCode, total: int, detail: str) -> ExecResult:
     return ExecResult(
         exit_code=exit_code,
         score=0.0,
@@ -246,6 +249,17 @@ def _failure(exit_code: ExitCode, total: int, detail: str) -> ExecResult:
         assertions=(),
         detail=detail,
     )
+
+
+def _malformed_envelope_result(total: int) -> ExecResult:
+    return _failed_result("error", total, "malformed result envelope")
+
+
+def _kill_for_timeout(
+    proc: subprocess.Popen[bytes], pgid: int, timeout_s: float, total: int
+) -> ExecResult:
+    _kill_process(proc, pgid)
+    return _failed_result("timeout", total, f"timeout after {timeout_s:.1f}s")
 
 
 def _kill_process(proc: subprocess.Popen[bytes], pgid: int) -> None:
@@ -297,29 +311,29 @@ def _result_from_envelope(
     status = payload.get("status")
     error = payload.get("error")
     if status not in ("ok", "syntax_error", "error"):
-        return _failure("error", total, "malformed result envelope")
+        return _malformed_envelope_result(total)
     if error is not None and not isinstance(error, str):
-        return _failure("error", total, "malformed result envelope")
+        return _malformed_envelope_result(total)
 
     if status == "syntax_error":
         detail = error if isinstance(error, str) and error else "syntax error"
-        return _failure("syntax_error", total, detail)
+        return _failed_result("syntax_error", total, detail)
     if status == "error":
         detail = error if isinstance(error, str) and error else "candidate error"
-        return _failure("error", total, detail)
+        return _failed_result("error", total, detail)
 
     raw_assertions = payload.get("assertions")
     if not isinstance(raw_assertions, list) or len(raw_assertions) != total:
-        return _failure("error", total, "malformed result envelope")
+        return _malformed_envelope_result(total)
 
     outcomes: list[AssertionOutcome] = []
     for index, item in enumerate(raw_assertions):
         if not isinstance(item, dict):
-            return _failure("error", total, "malformed result envelope")
+            return _malformed_envelope_result(total)
         passed = item.get("passed")
         assertion_detail = item.get("detail")
         if not isinstance(passed, bool) or not isinstance(assertion_detail, str):
-            return _failure("error", total, "malformed result envelope")
+            return _malformed_envelope_result(total)
         outcomes.append(
             AssertionOutcome(index=index, passed=passed, detail=assertion_detail)
         )
@@ -343,20 +357,89 @@ def _result_from_envelope(
     )
 
 
-def run_candidate(
-    code: str,
-    targets: Sequence[str],
-    timeout_s: float = DEFAULT_TIMEOUT_S,
+def _write_candidate_source(
+    proc: subprocess.Popen[bytes], payload: bytes
+) -> str | None:
+    assert proc.stdin is not None
+    try:
+        data = payload
+        while data:
+            written = proc.stdin.write(data)
+            if not written:
+                break
+            data = data[written:]
+    except BrokenPipeError:
+        pass
+    except OSError as exc:
+        return f"could not send candidate: {exc}"
+    finally:
+        try:
+            proc.stdin.close()
+        except OSError:
+            pass
+    return None
+
+
+def _collect_process_output(
+    proc: subprocess.Popen[bytes],
+    selector: selectors.BaseSelector,
+    deadline: float,
+    timeout_s: float,
+    total: int,
+) -> tuple[bytes, ExecResult | None]:
+    assert proc.stdout is not None
+    selector.register(proc.stdout, selectors.EVENT_READ)
+    chunks: list[bytes] = []
+    size = 0
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return b"", _kill_for_timeout(proc, proc.pid, timeout_s, total)
+        if not selector.select(remaining):
+            continue
+        chunk = os.read(proc.stdout.fileno(), 65536)
+        if not chunk:
+            break
+        size += len(chunk)
+        if size > OUTPUT_CAP_BYTES:
+            _kill_process(proc, proc.pid)
+            return b"", _failed_result("error", total, "output overflow")
+        chunks.append(chunk)
+    return b"".join(chunks), None
+
+
+def _result_from_runner_exit(
+    returncode: int, output: bytes, targets: Sequence[str]
 ) -> ExecResult:
-    """Run candidate code in a fresh interpreter and score its assertions."""
-    normalized = _validate_targets(targets)
-    total = len(normalized)
-    timeout = _normalize_timeout(timeout_s)
-    runner = _build_runner(normalized)
+    total = len(targets)
+    text = output.decode("utf-8", errors="replace")
+    if returncode != 0:
+        tail = text[-300:].strip()
+        detail = f"runner exited with status {returncode}"
+        if tail:
+            detail = f"{detail}: {tail}"
+        return _failed_result("error", total, detail[:DETAIL_LIMIT])
+
+    payload = _parse_envelope(text)
+    if payload is None:
+        if RESULT_MARKER not in text:
+            return _failed_result("error", total, "missing result envelope")
+        return _malformed_envelope_result(total)
+    return _result_from_envelope(payload, targets)
+
+
+def _execute_candidate(
+    code: str,
+    normalized_targets: Sequence[str],
+    timeout_s: float,
+) -> ExecResult:
+    total = len(normalized_targets)
+    timeout = _clamp_timeout(timeout_s)
+    runner = _render_child_source(normalized_targets)
     try:
         payload_bytes = code.encode("utf-8")
     except UnicodeEncodeError as exc:
-        return _failure(
+        return _failed_result(
             "error", total, f"candidate code is not UTF-8 encodable: {exc}"
         )
 
@@ -370,7 +453,7 @@ def run_candidate(
             start_new_session=True,
         )
     except OSError as exc:
-        return _failure("error", total, f"could not run candidate: {exc}")
+        return _failed_result("error", total, f"could not run candidate: {exc}")
     assert proc.stdin is not None
     assert proc.stdout is not None
     pgid = proc.pid
@@ -379,72 +462,44 @@ def run_candidate(
     completed = False
 
     try:
-        try:
-            data = payload_bytes
-            while data:
-                written = proc.stdin.write(data)
-                if not written:
-                    break
-                data = data[written:]
-        except OSError:
-            pass
-        finally:
-            try:
-                proc.stdin.close()
-            except OSError:
-                pass
+        send_error = _write_candidate_source(proc, payload_bytes)
+        if send_error is not None:
+            return _failed_result("error", total, send_error)
 
-        selector.register(proc.stdout, selectors.EVENT_READ)
-        chunks: list[bytes] = []
-        size = 0
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                _kill_process(proc, pgid)
-                return _failure(
-                    "timeout", total, f"timeout after {timeout:.1f}s"
-                )
-            if not selector.select(remaining):
-                continue
-            chunk = os.read(proc.stdout.fileno(), 65536)
-            if not chunk:
-                break
-            size += len(chunk)
-            if size > OUTPUT_CAP_BYTES:
-                _kill_process(proc, pgid)
-                return _failure("error", total, "output overflow")
-            chunks.append(chunk)
+        output, failure = _collect_process_output(
+            proc, selector, deadline, timeout, total
+        )
+        if failure is not None:
+            return failure
 
         wait_remaining = deadline - time.monotonic()
         try:
             proc.wait(timeout=max(wait_remaining, 0.01))
         except subprocess.TimeoutExpired:
-            _kill_process(proc, pgid)
-            return _failure("timeout", total, f"timeout after {timeout:.1f}s")
+            return _kill_for_timeout(proc, pgid, timeout, total)
         completed = True
 
-        output = b"".join(chunks).decode("utf-8", errors="replace")
-        if proc.returncode != 0:
-            tail = output[-300:].strip()
-            detail = f"runner exited with status {proc.returncode}"
-            if tail:
-                detail = f"{detail}: {tail}"
-            return _failure("error", total, detail[:DETAIL_LIMIT])
-
-        payload = _parse_envelope(output)
-        if payload is None:
-            if RESULT_MARKER not in output:
-                return _failure("error", total, "missing result envelope")
-            return _failure("error", total, "malformed result envelope")
-        return _result_from_envelope(payload, normalized)
+        assert proc.returncode is not None
+        return _result_from_runner_exit(proc.returncode, output, normalized_targets)
     finally:
         selector.close()
-        try:
-            proc.stdout.close()
-        except OSError:
-            pass
+        if proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
         if not completed:
             _kill_process(proc, pgid)
+
+
+def run_candidate(
+    code: str,
+    targets: Sequence[str],
+    timeout_s: float = DEFAULT_TIMEOUT_S,
+) -> ExecResult:
+    """Run candidate code in a fresh interpreter and score its assertions."""
+    normalized = _validate_targets(targets)
+    return _execute_candidate(code, normalized, timeout_s)
 
 
 def score_code_exec(
@@ -456,8 +511,8 @@ def score_code_exec(
     normalized = _validate_targets(targets)
     code = extract_code(generation)
     if not code.strip():
-        return _failure("error", len(normalized), "no code block found")
-    return run_candidate(code, normalized, timeout_s)
+        return _failed_result("error", len(normalized), "no code block found")
+    return _execute_candidate(code, normalized, timeout_s)
 
 
 def pass_at_k(n: int, c: int, k: int) -> float:
@@ -477,11 +532,11 @@ def _fixture_error(path: Path, line: int, reason: str) -> DemoFixtureError:
     return DemoFixtureError(f"{path}:{line}: {reason}")
 
 
-def _reject_json_constant(value: str) -> object:
+def _reject_json_constant(value: str) -> NoReturn:
     raise ValueError(f"invalid JSON constant {value!r}")
 
 
-def _string_list(value: object, path: Path, line: int, field: str) -> tuple[str, ...]:
+def _parse_nonempty_string_list(value: object, path: Path, line: int, field: str) -> tuple[str, ...]:
     if not isinstance(value, list) or not value:
         raise _fixture_error(path, line, f"{field} must be a non-empty list")
     strings: list[str] = []
@@ -494,11 +549,86 @@ def _string_list(value: object, path: Path, line: int, field: str) -> tuple[str,
     return tuple(strings)
 
 
+def _parse_demo_sample(
+    raw_sample: object, path: Path, line_number: int
+) -> DemoSample:
+    if not isinstance(raw_sample, dict):
+        raise _fixture_error(path, line_number, "sample must be an object")
+    if set(raw_sample) != {"generation", "expected_exit", "expected_score"}:
+        raise _fixture_error(
+            path,
+            line_number,
+            "sample must have exactly generation, expected_exit, expected_score",
+        )
+    generation = raw_sample["generation"]
+    expected_exit = raw_sample["expected_exit"]
+    expected_score = raw_sample["expected_score"]
+    if not isinstance(generation, str) or not generation.strip():
+        raise _fixture_error(
+            path, line_number, "generation must be a non-empty string"
+        )
+    if not _is_exit_code(expected_exit):
+        raise _fixture_error(
+            path, line_number, "expected_exit is not a known exit code"
+        )
+    if isinstance(expected_score, bool) or not isinstance(
+        expected_score, (int, float)
+    ):
+        raise _fixture_error(
+            path, line_number, "expected_score must be a number in [0, 1]"
+        )
+    try:
+        score = float(expected_score)
+    except (OverflowError, ValueError):
+        raise _fixture_error(
+            path, line_number, "expected_score must be a number in [0, 1]"
+        ) from None
+    if not math.isfinite(score) or not 0.0 <= score <= 1.0:
+        raise _fixture_error(
+            path, line_number, "expected_score must be a number in [0, 1]"
+        )
+    return DemoSample(
+        generation=generation,
+        expected_exit=expected_exit,
+        expected_score=score,
+    )
+
+
+def _parse_demo_case(
+    record: dict[str, object],
+    path: Path,
+    line_number: int,
+    seen_task_ids: set[str],
+) -> DemoCase:
+    if set(record) != {"task_id", "targets", "samples"}:
+        raise _fixture_error(
+            path, line_number, "record must have exactly task_id, targets, samples"
+        )
+
+    task_id = record["task_id"]
+    if not isinstance(task_id, str) or not task_id.strip():
+        raise _fixture_error(path, line_number, "task_id must be a non-empty string")
+    if task_id in seen_task_ids:
+        raise _fixture_error(path, line_number, f"duplicate task_id {task_id!r}")
+    seen_task_ids.add(task_id)
+    targets = _parse_nonempty_string_list(
+        record["targets"], path, line_number, "targets"
+    )
+
+    raw_samples = record["samples"]
+    if not isinstance(raw_samples, list) or not raw_samples:
+        raise _fixture_error(path, line_number, "samples must be a non-empty list")
+    samples = [
+        _parse_demo_sample(sample, path, line_number) for sample in raw_samples
+    ]
+    return DemoCase(task_id=task_id, targets=targets, samples=tuple(samples))
+
+
 def load_demo_cases(path: Path) -> tuple[DemoCase, ...]:
     """Load and strictly validate the handcrafted demo JSONL fixture."""
     raw_lines = path.read_bytes().splitlines()
     cases: list[DemoCase] = []
-    seen: set[str] = set()
+    seen_task_ids: set[str] = set()
     for line_number, raw_line in enumerate(raw_lines, start=1):
         try:
             line = raw_line.decode("utf-8")
@@ -518,104 +648,24 @@ def load_demo_cases(path: Path) -> tuple[DemoCase, ...]:
             ) from None
         if not isinstance(record, dict):
             raise _fixture_error(path, line_number, "record must be an object")
-        if set(record) != {"task_id", "targets", "samples"}:
-            raise _fixture_error(
-                path, line_number, "record must have exactly task_id, targets, samples"
-            )
-
-        task_id = record["task_id"]
-        if not isinstance(task_id, str) or not task_id.strip():
-            raise _fixture_error(path, line_number, "task_id must be a non-empty string")
-        if task_id in seen:
-            raise _fixture_error(path, line_number, f"duplicate task_id {task_id!r}")
-        seen.add(task_id)
-        targets = _string_list(record["targets"], path, line_number, "targets")
-
-        raw_samples = record["samples"]
-        if not isinstance(raw_samples, list) or not raw_samples:
-            raise _fixture_error(
-                path, line_number, "samples must be a non-empty list"
-            )
-        samples: list[DemoSample] = []
-        for sample in raw_samples:
-            if not isinstance(sample, dict):
-                raise _fixture_error(path, line_number, "sample must be an object")
-            if set(sample) != {"generation", "expected_exit", "expected_score"}:
-                raise _fixture_error(
-                    path,
-                    line_number,
-                    "sample must have exactly generation, expected_exit, expected_score",
-                )
-            generation = sample["generation"]
-            expected_exit = sample["expected_exit"]
-            expected_score = sample["expected_score"]
-            if not isinstance(generation, str) or not generation.strip():
-                raise _fixture_error(
-                    path, line_number, "generation must be a non-empty string"
-                )
-            if not isinstance(expected_exit, str) or expected_exit not in EXIT_CODES:
-                raise _fixture_error(
-                    path, line_number, "expected_exit is not a known exit code"
-                )
-            if isinstance(expected_score, bool) or not isinstance(
-                expected_score, (int, float)
-            ):
-                raise _fixture_error(
-                    path, line_number, "expected_score must be a number in [0, 1]"
-                )
-            try:
-                score = float(expected_score)
-            except (OverflowError, ValueError):
-                raise _fixture_error(
-                    path, line_number, "expected_score must be a number in [0, 1]"
-                ) from None
-            if not math.isfinite(score) or not 0.0 <= score <= 1.0:
-                raise _fixture_error(
-                    path, line_number, "expected_score must be a number in [0, 1]"
-                )
-            samples.append(
-                DemoSample(
-                    generation=generation,
-                    expected_exit=cast(ExitCode, expected_exit),
-                    expected_score=score,
-                )
-            )
         cases.append(
-            DemoCase(
-                task_id=task_id,
-                targets=targets,
-                samples=tuple(samples),
-            )
+            _parse_demo_case(record, path, line_number, seen_task_ids)
         )
     if not cases:
         raise DemoFixtureError(f"{path}: no demo cases")
     return tuple(cases)
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    """Run the deterministic reference demo."""
-    args = list(sys.argv[1:] if argv is None else argv)
-    if args and args != ["demo"]:
-        print("usage: python main.py [demo]", file=sys.stderr)
-        return 2
-
-    try:
-        cases = load_demo_cases(DEMO_FIXTURE)
-    except OSError as exc:
-        print(f"error: cannot read {DEMO_FIXTURE}: {exc}", file=sys.stderr)
-        return 2
-    except DemoFixtureError as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 1
-
+def _run_demo(
+    cases: Sequence[DemoCase],
+    scorer: Callable[[str, Sequence[str], float], ExecResult],
+) -> bool:
     all_ok = True
     for case in cases:
         sample_count = len(case.samples)
         pass_count = 0
         for index, sample in enumerate(case.samples):
-            result = score_code_exec(
-                sample.generation, case.targets, DEMO_TIMEOUT_S
-            )
+            result = scorer(sample.generation, case.targets, DEMO_TIMEOUT_S)
             if result.exit_code == "pass":
                 pass_count += 1
             matches = result.exit_code == sample.expected_exit and math.isclose(
@@ -643,7 +693,26 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"{case.task_id}: n={sample_count} c={pass_count} "
                 f"pass@{k}={pass_at_k(sample_count, pass_count, k):.3f}"
             )
+    return all_ok
 
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Run the deterministic reference demo."""
+    args = list(sys.argv[1:] if argv is None else argv)
+    if args and args != ["demo"]:
+        print("usage: python main.py [demo]", file=sys.stderr)
+        return 2
+
+    try:
+        cases = load_demo_cases(DEMO_FIXTURE)
+    except OSError as exc:
+        print(f"error: cannot read {DEMO_FIXTURE}: {exc}", file=sys.stderr)
+        return 2
+    except DemoFixtureError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+    all_ok = _run_demo(cases, score_code_exec)
     print("demo: ok" if all_ok else "demo: mismatch")
     return 0 if all_ok else 1
 

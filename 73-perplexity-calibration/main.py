@@ -126,17 +126,17 @@ def _calibration_vectors(
     confidences: ArrayLike, correct: ArrayLike
 ) -> tuple[FloatArray, FloatArray]:
     """Validate one confidence and one binary correctness value per prediction."""
-    p = _float_vector(confidences, "confidences")
-    y = _float_vector(correct, "correct", allow_bool=True)
-    if p.size != y.size:
+    confidence_values = _float_vector(confidences, "confidences")
+    correct_values = _float_vector(correct, "correct", allow_bool=True)
+    if confidence_values.size != correct_values.size:
         raise ValueError("confidences and correct must have the same length")
-    if not bool(np.all(np.isfinite(p))):
+    if not bool(np.all(np.isfinite(confidence_values))):
         raise ValueError("confidences must be finite")
-    if bool(np.any((p < 0.0) | (p > 1.0))):
+    if bool(np.any((confidence_values < 0.0) | (confidence_values > 1.0))):
         raise ValueError("confidences must lie in [0, 1]")
-    if not bool(np.all((y == 0.0) | (y == 1.0))):
+    if not bool(np.all((correct_values == 0.0) | (correct_values == 1.0))):
         raise ValueError("correct entries must be 0 or 1")
-    return p, y
+    return confidence_values, correct_values
 
 
 def _validated_bins(bins: int) -> int:
@@ -153,13 +153,13 @@ def _validated_bins(bins: int) -> int:
 
 
 def _reliability_from_arrays(
-    p: FloatArray, y: FloatArray, bins: int
+    confidences: FloatArray, correct: FloatArray, bins: int
 ) -> ReliabilityData:
     """Compute per-bin confidence, accuracy, and count without empty-bin warnings."""
-    indices = np.minimum((p * bins).astype(np.int64), bins - 1)
+    indices = np.minimum((confidences * bins).astype(np.int64), bins - 1)
     counts = np.bincount(indices, minlength=bins)
-    confidence_sums = np.bincount(indices, weights=p, minlength=bins)
-    correct_sums = np.bincount(indices, weights=y, minlength=bins)
+    confidence_sums = np.bincount(indices, weights=confidences, minlength=bins)
+    correct_sums = np.bincount(indices, weights=correct, minlength=bins)
     mean_confidence = np.zeros(bins, dtype=np.float64)
     mean_accuracy = np.zeros(bins, dtype=np.float64)
     populated = counts > 0
@@ -180,10 +180,14 @@ def _ece_from_stats(
     return float(np.sum(weights * gaps))
 
 
-def _ece_from_arrays(p: FloatArray, y: FloatArray, bins: int) -> float:
-    if p.size == 0:
+def _ece_from_arrays(
+    confidences: FloatArray, correct: FloatArray, bins: int
+) -> float:
+    if confidences.size == 0:
         return 0.0
-    return _ece_from_stats(*_reliability_from_arrays(p, y, bins))
+    return _ece_from_stats(
+        *_reliability_from_arrays(confidences, correct, bins)
+    )
 
 
 def expected_calibration_error(
@@ -194,20 +198,28 @@ def expected_calibration_error(
     Confidence and correctness must be one value per prediction. Empty input is
     ``0.0``; use :class:`CalibrationReport` when the populated-bin count matters.
     """
-    p, y = _calibration_vectors(confidences, correct)
-    return _ece_from_arrays(p, y, _validated_bins(bins))
+    confidence_values, correct_values = _calibration_vectors(
+        confidences, correct
+    )
+    return _ece_from_arrays(
+        confidence_values, correct_values, _validated_bins(bins)
+    )
 
 
 def brier_score(confidences: ArrayLike, correct: ArrayLike) -> float:
     """Return the mean squared error between confidence and binary outcome."""
-    p, y = _calibration_vectors(confidences, correct)
-    return _brier_from_arrays(p, y)
+    confidence_values, correct_values = _calibration_vectors(
+        confidences, correct
+    )
+    return _brier_from_arrays(confidence_values, correct_values)
 
 
-def _brier_from_arrays(p: FloatArray, y: FloatArray) -> float:
-    if p.size == 0:
+def _brier_from_arrays(
+    confidences: FloatArray, correct: FloatArray
+) -> float:
+    if confidences.size == 0:
         return 0.0
-    return float(np.mean(np.square(p - y)))
+    return float(np.mean(np.square(confidences - correct)))
 
 
 def reliability_diagram(
@@ -219,8 +231,12 @@ def reliability_diagram(
     zero; plotting code should mask on ``counts > 0``. Empty input returns
     zero-filled arrays of length ``bins``.
     """
-    p, y = _calibration_vectors(confidences, correct)
-    return _reliability_from_arrays(p, y, _validated_bins(bins))
+    confidence_values, correct_values = _calibration_vectors(
+        confidences, correct
+    )
+    return _reliability_from_arrays(
+        confidence_values, correct_values, _validated_bins(bins)
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -233,18 +249,21 @@ class BrierDecomposition:
     base_rate: float
 
 
-def _decomposition_from_arrays(p: FloatArray, y: FloatArray) -> BrierDecomposition:
-    if p.size == 0:
+def _decomposition_from_arrays(
+    confidences: FloatArray, correct: FloatArray
+) -> BrierDecomposition:
+    if confidences.size == 0:
         return BrierDecomposition(
             reliability=0.0, resolution=0.0, uncertainty=0.0, base_rate=0.0
         )
-    unique, inverse = np.unique(p, return_inverse=True)
+    unique, inverse = np.unique(confidences, return_inverse=True)
     counts = np.bincount(inverse, minlength=int(unique.size)).astype(np.float64)
     accuracy = (
-        np.bincount(inverse, weights=y, minlength=int(unique.size)) / counts
+        np.bincount(inverse, weights=correct, minlength=int(unique.size))
+        / counts
     )
-    base_rate = float(np.mean(y))
-    weights = counts / float(p.size)
+    base_rate = float(np.mean(correct))
+    weights = counts / float(confidences.size)
     reliability = float(np.sum(weights * np.square(unique - accuracy)))
     resolution = float(np.sum(weights * np.square(accuracy - base_rate)))
     uncertainty = base_rate * (1.0 - base_rate)
@@ -265,8 +284,10 @@ def brier_decomposition(
     bin's mean confidence would leave a within-bin variance term out of the
     identity and make the decomposition disagree with the Brier score.
     """
-    p, y = _calibration_vectors(confidences, correct)
-    return _decomposition_from_arrays(p, y)
+    confidence_values, correct_values = _calibration_vectors(
+        confidences, correct
+    )
+    return _decomposition_from_arrays(confidence_values, correct_values)
 
 
 @dataclass(frozen=True, slots=True)
@@ -286,19 +307,23 @@ class CalibrationReport:
         cls, confidences: ArrayLike, correct: ArrayLike, bins: int = 10
     ) -> CalibrationReport:
         """Pool all predictions into one report for a model."""
-        p, y = _calibration_vectors(confidences, correct)
+        confidence_values, correct_values = _calibration_vectors(
+            confidences, correct
+        )
         validated_bins = _validated_bins(bins)
         mean_confidence, mean_accuracy, counts = _reliability_from_arrays(
-            p, y, validated_bins
+            confidence_values, correct_values, validated_bins
         )
         return cls(
             ece=_ece_from_stats(mean_confidence, mean_accuracy, counts),
-            brier=_brier_from_arrays(p, y),
+            brier=_brier_from_arrays(confidence_values, correct_values),
             reliability=(mean_confidence, mean_accuracy, counts),
-            decomposition=_decomposition_from_arrays(p, y),
+            decomposition=_decomposition_from_arrays(
+                confidence_values, correct_values
+            ),
             populated_bins=int(np.count_nonzero(counts)),
             bins=validated_bins,
-            n_samples=int(p.size),
+            n_samples=int(confidence_values.size),
         )
 
     def to_dict(self) -> dict[str, object]:

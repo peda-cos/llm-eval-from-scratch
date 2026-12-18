@@ -17,10 +17,18 @@ import re
 import sys
 import tempfile
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
 
 from eval_runner import Generation, ModelAdapter, RunnerError, run_eval
+from eval_runner.runner import (
+    DEFAULT_BOOTSTRAP_SAMPLES,
+    DEFAULT_CODE_TIMEOUT_S,
+    DEFAULT_SEED,
+    SCHEMA_VERSION,
+    EvalReport,
+)
 from eval_runner.tasks import (
     DEFAULT_FIXTURE,
     FixtureValidationError,
@@ -28,7 +36,6 @@ from eval_runner.tasks import (
     load_fixtures,
 )
 
-SCHEMA_VERSION: Final[int] = 1
 DEMO_ADAPTER_COUNT: Final[int] = 3
 DEFAULT_JSON_OUT: Final[Path] = Path("artifacts/eval_report.json")
 ARITHMETIC_RE: Final[re.Pattern[str]] = re.compile(
@@ -36,13 +43,13 @@ ARITHMETIC_RE: Final[re.Pattern[str]] = re.compile(
 )
 
 
-def _token_fields(text: str, confidence: float) -> tuple[float, int]:
+def _token_nll_and_count(text: str, confidence: float) -> tuple[float, int]:
     count = max(1, len(text.split()))
     return -math.log(confidence) * count, count
 
 
 def _generation(text: str, confidence: float) -> Generation:
-    token_nll, token_count = _token_fields(text, confidence)
+    token_nll, token_count = _token_nll_and_count(text, confidence)
     return Generation(
         text=text,
         confidence=confidence,
@@ -51,8 +58,8 @@ def _generation(text: str, confidence: float) -> Generation:
     )
 
 
-def _digest(task: TaskSpec, salt: str, modulus: int) -> int:
-    payload = f"{salt}:{task['task_id']}".encode("utf-8")
+def _salted_index(task_id: str, salt: str, modulus: int) -> int:
+    payload = f"{salt}:{task_id}".encode("utf-8")
     return int.from_bytes(hashlib.sha256(payload).digest()[:8], "big") % modulus
 
 
@@ -101,24 +108,33 @@ def _wrong_text(task: TaskSpec, salt: str) -> str:
     category = task["category"]
     targets = task["targets"]
     if category == "arithmetic":
-        try:
-            base = int(targets[0])
-        except ValueError:
-            base = 0
-        return str(base + 1 + _digest(task, salt, 3))
+        base = int(targets[0])
+        return str(base + 1 + _salted_index(task["task_id"], salt, 3))
     if category == "mcq":
         candidates = [letter for letter in "ABCDE" if letter not in targets]
-        return candidates[_digest(task, salt, len(candidates))] if candidates else "A"
+        return (
+            candidates[_salted_index(task["task_id"], salt, len(candidates))]
+            if candidates
+            else "A"
+        )
     if category == "classification":
-        candidates = [label for label in ("technical", "negative", "positive", "billing") if label not in targets]
-        return candidates[_digest(task, salt, len(candidates))] if candidates else "other"
+        candidates = [
+            label
+            for label in ("technical", "negative", "positive", "billing")
+            if label not in targets
+        ]
+        return (
+            candidates[_salted_index(task["task_id"], salt, len(candidates))]
+            if candidates
+            else "other"
+        )
     if category == "summary":
         options = (
             "An unrelated answer.",
             "No summary is available.",
             "This covers something else entirely.",
         )
-        return options[_digest(task, salt, len(options))]
+        return options[_salted_index(task["task_id"], salt, len(options))]
     if category == "code_exec":
         return _wrong_code(task["prompt"])
     return "unrelated"
@@ -170,10 +186,8 @@ def demo_adapters() -> list[ModelAdapter]:
     return [RuleBasedAdapter(), BiasedAdapter(), NoisyAdapter()]
 
 
-def check_demo_clean(report: object, task_count: int) -> None:
+def check_demo_clean(report: EvalReport, task_count: int) -> None:
     """Enforce the demo's clean-run criteria, raising a gate error otherwise."""
-    from eval_runner.runner import EvalReport
-
     if not isinstance(report, EvalReport):
         raise RunnerError("gate", "demo report has an unexpected type")
     expected = DEMO_ADAPTER_COUNT * task_count
@@ -223,7 +237,7 @@ def _error_payload(exc: BaseException) -> dict[str, object]:
     return {"schema_version": SCHEMA_VERSION, "status": "error", "error": error}
 
 
-def _write_json(path: Path, payload: dict[str, object]) -> None:
+def _write_json_atomic(path: Path, payload: dict[str, object]) -> None:
     text = json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n"
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(
@@ -272,50 +286,69 @@ def _positive_float(value: str) -> float:
     return parsed
 
 
-def _run_demo(args: argparse.Namespace) -> int:
-    tasks_path: Path = args.tasks
-    json_out: Path = args.json_out
+@dataclass(frozen=True, slots=True)
+class DemoOptions:
+    tasks_path: Path
+    json_out: Path
+    parallel: bool
+    workers: int | None
+    bootstrap_samples: int
+    seed: int
+    code_timeout_s: float
+
+
+def _demo_options(args: argparse.Namespace) -> DemoOptions:
+    return DemoOptions(
+        tasks_path=args.tasks,
+        json_out=args.json_out,
+        parallel=args.parallel,
+        workers=args.workers,
+        bootstrap_samples=args.bootstrap,
+        seed=args.seed,
+        code_timeout_s=args.code_timeout,
+    )
+
+
+def _emit_failure(
+    json_out: Path, exc: BaseException, *, include_type: bool = False
+) -> int:
+    payload = _error_payload(exc)
     try:
-        tasks = load_fixtures(tasks_path)
+        _write_json_atomic(json_out, payload)
+    except OSError as write_exc:
+        print(f"error: could not write {json_out}: {write_exc}", file=sys.stderr)
+    error = payload["error"]
+    assert isinstance(error, dict)
+    message = f"{type(exc).__name__}: {exc}" if include_type else str(exc)
+    print(f"error[{error['stage']}]: {message}", file=sys.stderr)
+    return 1
+
+
+def _run_demo(options: DemoOptions) -> int:
+    json_out = options.json_out
+    try:
+        tasks = load_fixtures(options.tasks_path)
     except (FixtureValidationError, OSError) as exc:
-        payload = _error_payload(exc)
-        try:
-            _write_json(json_out, payload)
-        except OSError as write_exc:
-            print(f"error: could not write {json_out}: {write_exc}", file=sys.stderr)
-        print(f"error[{payload['error']['stage']}]: {exc}", file=sys.stderr)  # type: ignore[index]
-        return 1
+        return _emit_failure(json_out, exc)
 
     try:
         report = run_eval(
             demo_adapters(),
             tasks,
-            parallel=args.parallel,
-            workers=args.workers,
-            bootstrap_samples=args.bootstrap,
-            seed=args.seed,
-            code_timeout_s=args.code_timeout,
+            parallel=options.parallel,
+            workers=options.workers,
+            bootstrap_samples=options.bootstrap_samples,
+            seed=options.seed,
+            code_timeout_s=options.code_timeout_s,
         )
         check_demo_clean(report, len(tasks))
     except RunnerError as exc:
-        payload = _error_payload(exc)
-        try:
-            _write_json(json_out, payload)
-        except OSError as write_exc:
-            print(f"error: could not write {json_out}: {write_exc}", file=sys.stderr)
-        print(f"error[{exc.stage}]: {exc}", file=sys.stderr)
-        return 1
+        return _emit_failure(json_out, exc)
     except Exception as exc:
-        payload = _error_payload(exc)
-        try:
-            _write_json(json_out, payload)
-        except OSError as write_exc:
-            print(f"error: could not write {json_out}: {write_exc}", file=sys.stderr)
-        print(f"error[runtime]: {type(exc).__name__}: {exc}", file=sys.stderr)
-        return 1
+        return _emit_failure(json_out, exc, include_type=True)
 
     try:
-        _write_json(json_out, report.to_dict())
+        _write_json_atomic(json_out, report.to_dict())
     except OSError as exc:
         print(f"error: could not write {json_out}: {exc}", file=sys.stderr)
         return 1
@@ -346,9 +379,15 @@ def _build_parser() -> argparse.ArgumentParser:
         help="run tasks sequentially in fixture order",
     )
     demo.add_argument("--workers", type=_positive_int, default=None)
-    demo.add_argument("--bootstrap", type=_positive_int, default=500)
-    demo.add_argument("--seed", type=int, default=7)
-    demo.add_argument("--code-timeout", type=_positive_float, default=2.0)
+    demo.add_argument(
+        "--bootstrap", type=_positive_int, default=DEFAULT_BOOTSTRAP_SAMPLES
+    )
+    demo.add_argument("--seed", type=int, default=DEFAULT_SEED)
+    demo.add_argument(
+        "--code-timeout",
+        type=_positive_float,
+        default=DEFAULT_CODE_TIMEOUT_S,
+    )
     return parser
 
 
@@ -360,7 +399,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         raw = ["demo", *raw]
     args = _build_parser().parse_args(raw)
     if args.command == "demo":
-        return _run_demo(args)
+        return _run_demo(_demo_options(args))
     return 2
 
 
