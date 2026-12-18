@@ -48,6 +48,12 @@ def test_markdown_sorts_rounds_and_truncates() -> None:
     )
 
 
+def test_markdown_model_id_escapes_backslash_before_pipe() -> None:
+    row = make_row(r"a\|b", 0.5, 0.4, 0.6, 0.5, 2)
+    rendered = render_markdown([row])
+    assert r"a\\\|b" in rendered
+
+
 def test_markdown_ci_label_tracks_alpha() -> None:
     row = make_row("m", 0.5, 0.4, 0.6, 1.0, 2)
     rendered = render_markdown([row], alpha=0.10)

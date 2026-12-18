@@ -131,6 +131,10 @@ def _choices(values: frozenset[str]) -> str:
     return ", ".join(sorted(values))
 
 
+def _reject_json_constant(value: str) -> object:
+    raise ValueError(f"invalid JSON constant {value!r}")
+
+
 def validate_task(record: object, *, line: int = 1) -> list[TaskError]:
     """Return every record-local contract violation, never raising."""
     if not isinstance(record, dict):
@@ -197,13 +201,13 @@ def validate_task(record: object, *, line: int = 1) -> list[TaskError]:
                     "prompt must not contain trailing whitespace",
                 )
             )
-        elif "\n\n" in prompt:
+        elif any(not part.strip() for part in prompt.splitlines()):
             errors.append(
                 _error(
                     line,
                     "invalid_prompt",
                     "prompt",
-                    "prompt must not contain a blank-line few-shot block",
+                    "prompt must not contain a blank line",
                 )
             )
 
@@ -211,7 +215,9 @@ def validate_task(record: object, *, line: int = 1) -> list[TaskError]:
     targets_ok = (
         isinstance(targets, list)
         and len(targets) > 0
-        and all(isinstance(target, str) for target in targets)
+        and all(
+            isinstance(target, str) and bool(target.strip()) for target in targets
+        )
     )
     if "targets" in record and not targets_ok:
         errors.append(
@@ -219,7 +225,7 @@ def validate_task(record: object, *, line: int = 1) -> list[TaskError]:
                 line,
                 "invalid_targets",
                 "targets",
-                "targets must be a non-empty list of strings",
+                "targets must be a non-empty list of non-empty strings",
             )
         )
 
@@ -302,7 +308,6 @@ def validate_task(record: object, *, line: int = 1) -> list[TaskError]:
                             "few-shot prompt must be a non-empty string",
                         )
                     )
-                    continue
                 if not isinstance(completion, str) or not completion.strip():
                     errors.append(
                         _error(
@@ -344,7 +349,7 @@ def validate_task(record: object, *, line: int = 1) -> list[TaskError]:
                 )
             )
 
-    if category == "mcq" and metric == "exact_match" and targets_ok and isinstance(targets, list):
+    if category == "mcq" and targets_ok and isinstance(targets, list):
         if len(targets) != 1 or not isinstance(targets[0], str) or MCQ_TARGET_RE.fullmatch(targets[0]) is None:
             errors.append(
                 _error(
@@ -376,7 +381,7 @@ def validate_file(path: str | Path) -> tuple[list[TaskSpec], list[TaskError]]:
                 continue
 
             try:
-                record = json.loads(text)
+                record = json.loads(text, parse_constant=_reject_json_constant)
             except json.JSONDecodeError as exc:
                 errors.append(
                     _error(
@@ -384,6 +389,16 @@ def validate_file(path: str | Path) -> tuple[list[TaskSpec], list[TaskError]]:
                         "parse_error",
                         "$",
                         f"invalid JSON: {exc.msg} at column {exc.colno}",
+                    )
+                )
+                continue
+            except (ValueError, RecursionError) as exc:
+                errors.append(
+                    _error(
+                        line_number,
+                        "parse_error",
+                        "$",
+                        f"invalid JSON: {exc}",
                     )
                 )
                 continue

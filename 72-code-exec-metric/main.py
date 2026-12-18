@@ -227,6 +227,16 @@ def _build_runner(targets: Sequence[str]) -> str:
     )
 
 
+def _normalize_timeout(timeout_s: float) -> float:
+    try:
+        requested = float(timeout_s)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("timeout_s must be a finite number") from exc
+    if not math.isfinite(requested):
+        raise ValueError("timeout_s must be a finite number")
+    return min(MAX_TIMEOUT_S, max(MIN_TIMEOUT_S, requested))
+
+
 def _failure(exit_code: ExitCode, total: int, detail: str) -> ExecResult:
     return ExecResult(
         exit_code=exit_code,
@@ -238,19 +248,13 @@ def _failure(exit_code: ExitCode, total: int, detail: str) -> ExecResult:
     )
 
 
-def _kill_process(proc: subprocess.Popen[bytes]) -> None:
-    if proc.poll() is not None:
-        proc.wait()
-        return
+def _kill_process(proc: subprocess.Popen[bytes], pgid: int) -> None:
     if os.name == "posix":
         try:
-            os.killpg(proc.pid, signal.SIGKILL)
+            os.killpg(pgid, signal.SIGKILL)
         except (ProcessLookupError, PermissionError):
-            try:
-                proc.kill()
-            except ProcessLookupError:
-                pass
-    else:
+            pass
+    if proc.poll() is None:
         try:
             proc.kill()
         except ProcessLookupError:
@@ -258,7 +262,10 @@ def _kill_process(proc: subprocess.Popen[bytes]) -> None:
     try:
         proc.wait(timeout=1.0)
     except subprocess.TimeoutExpired:
-        proc.kill()
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
         try:
             proc.wait(timeout=1.0)
         except subprocess.TimeoutExpired:
@@ -266,15 +273,21 @@ def _kill_process(proc: subprocess.Popen[bytes]) -> None:
 
 
 def _parse_envelope(output: str) -> dict[str, object] | None:
-    marker_index = output.rfind(RESULT_MARKER)
-    if marker_index < 0:
-        return None
-    start = marker_index + len(RESULT_MARKER)
-    try:
-        payload, _ = json.JSONDecoder().raw_decode(output, start)
-    except json.JSONDecodeError:
-        return None
-    return payload if isinstance(payload, dict) else None
+    decoder = json.JSONDecoder()
+    search_end = len(output)
+    while True:
+        marker_index = output.rfind(RESULT_MARKER, 0, search_end)
+        if marker_index < 0:
+            return None
+        start = marker_index + len(RESULT_MARKER)
+        try:
+            payload, _ = decoder.raw_decode(output, start)
+        except json.JSONDecodeError:
+            search_end = marker_index
+            continue
+        if isinstance(payload, dict):
+            return payload
+        search_end = marker_index
 
 
 def _result_from_envelope(
@@ -338,31 +351,42 @@ def run_candidate(
     """Run candidate code in a fresh interpreter and score its assertions."""
     normalized = _validate_targets(targets)
     total = len(normalized)
-    timeout = min(MAX_TIMEOUT_S, max(MIN_TIMEOUT_S, timeout_s))
+    timeout = _normalize_timeout(timeout_s)
     runner = _build_runner(normalized)
+    try:
+        payload_bytes = code.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        return _failure(
+            "error", total, f"candidate code is not UTF-8 encodable: {exc}"
+        )
 
-    proc = subprocess.Popen(
-        [sys.executable, "-I", "-c", runner],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        bufsize=0,
-        start_new_session=True,
-    )
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, "-I", "-c", runner],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            bufsize=0,
+            start_new_session=True,
+        )
+    except OSError as exc:
+        return _failure("error", total, f"could not run candidate: {exc}")
     assert proc.stdin is not None
     assert proc.stdout is not None
+    pgid = proc.pid
     deadline = time.monotonic() + timeout
     selector = selectors.DefaultSelector()
+    completed = False
 
     try:
         try:
-            data = code.encode("utf-8")
+            data = payload_bytes
             while data:
                 written = proc.stdin.write(data)
                 if not written:
                     break
                 data = data[written:]
-        except BrokenPipeError:
+        except OSError:
             pass
         finally:
             try:
@@ -376,7 +400,7 @@ def run_candidate(
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                _kill_process(proc)
+                _kill_process(proc, pgid)
                 return _failure(
                     "timeout", total, f"timeout after {timeout:.1f}s"
                 )
@@ -387,7 +411,7 @@ def run_candidate(
                 break
             size += len(chunk)
             if size > OUTPUT_CAP_BYTES:
-                _kill_process(proc)
+                _kill_process(proc, pgid)
                 return _failure("error", total, "output overflow")
             chunks.append(chunk)
 
@@ -395,8 +419,9 @@ def run_candidate(
         try:
             proc.wait(timeout=max(wait_remaining, 0.01))
         except subprocess.TimeoutExpired:
-            _kill_process(proc)
+            _kill_process(proc, pgid)
             return _failure("timeout", total, f"timeout after {timeout:.1f}s")
+        completed = True
 
         output = b"".join(chunks).decode("utf-8", errors="replace")
         if proc.returncode != 0:
@@ -418,8 +443,8 @@ def run_candidate(
             proc.stdout.close()
         except OSError:
             pass
-        if proc.poll() is None:
-            _kill_process(proc)
+        if not completed:
+            _kill_process(proc, pgid)
 
 
 def score_code_exec(
@@ -452,6 +477,10 @@ def _fixture_error(path: Path, line: int, reason: str) -> DemoFixtureError:
     return DemoFixtureError(f"{path}:{line}: {reason}")
 
 
+def _reject_json_constant(value: str) -> object:
+    raise ValueError(f"invalid JSON constant {value!r}")
+
+
 def _string_list(value: object, path: Path, line: int, field: str) -> tuple[str, ...]:
     if not isinstance(value, list) or not value:
         raise _fixture_error(path, line, f"{field} must be a non-empty list")
@@ -478,10 +507,14 @@ def load_demo_cases(path: Path) -> tuple[DemoCase, ...]:
         if not line.strip():
             continue
         try:
-            record = json.loads(line)
+            record = json.loads(line, parse_constant=_reject_json_constant)
         except json.JSONDecodeError as exc:
             raise _fixture_error(
                 path, line_number, f"invalid JSON: {exc.msg}"
+            ) from None
+        except (ValueError, RecursionError) as exc:
+            raise _fixture_error(
+                path, line_number, f"invalid JSON: {exc}"
             ) from None
         if not isinstance(record, dict):
             raise _fixture_error(path, line_number, "record must be an object")

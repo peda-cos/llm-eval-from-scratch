@@ -118,7 +118,7 @@ def test_pairs_with_fewer_than_two_shared_tasks_are_omitted() -> None:
 
 @pytest.mark.parametrize(
     "scores",
-    [[], [0.5, 1.1], [0.5, float("nan")], [[0.1], [0.2]]],
+    [[], [0.5, 1.1], [0.5, float("nan")], [[0.1], [0.2]], ["0.5"], [True]],
 )
 def test_bootstrap_rejects_invalid_score_vectors(scores: object) -> None:
     with pytest.raises(ValueError):

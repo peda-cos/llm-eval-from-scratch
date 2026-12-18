@@ -8,6 +8,7 @@ JSON report is reproducible on the same fixture.
 from __future__ import annotations
 
 import math
+import operator
 import random
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -94,10 +95,28 @@ class LeaderboardReport:
 
 
 def _validate_alpha(alpha: float) -> float:
-    value = float(alpha)
+    try:
+        value = float(alpha)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("alpha must be a finite number in (0, 1)") from exc
     if not math.isfinite(value) or not 0.0 < value < 1.0:
         raise ValueError("alpha must be a finite number in (0, 1)")
     return value
+
+
+def _validate_seed(seed: int | None) -> int | None:
+    """Return a non-negative Python int seed, or None."""
+    if seed is None:
+        return None
+    if isinstance(seed, bool):
+        raise ValueError("seed must be a non-negative integer or None")
+    try:
+        value = operator.index(seed)
+    except TypeError as exc:
+        raise ValueError("seed must be a non-negative integer or None") from exc
+    if value < 0:
+        raise ValueError("seed must be a non-negative integer or None")
+    return int(value)
 
 
 def _validate_bootstrap(b: int, alpha: float) -> float:
@@ -107,7 +126,11 @@ def _validate_bootstrap(b: int, alpha: float) -> float:
 
 
 def _score_vector(values: Sequence[float], name: str) -> list[float]:
-    materialized = [float(value) for value in values]
+    materialized: list[float] = []
+    for value in values:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"{name} must contain numeric values")
+        materialized.append(float(value))
     if not materialized:
         raise ValueError(f"{name} must contain at least one value")
     for value in materialized:
@@ -132,7 +155,8 @@ def _bootstrap_interval(
     values: Sequence[float], b: int, alpha: float, seed: int | None
 ) -> tuple[float, float]:
     alpha_value = _validate_bootstrap(b, alpha)
-    rng = random.Random(seed)
+    seed_value = _validate_seed(seed)
+    rng = random.Random(seed_value)
     n = len(values)
     means = [sum(values[rng.randrange(n)] for _ in range(n)) / n for _ in range(b)]
     means.sort()
@@ -170,8 +194,11 @@ def bootstrap_pairwise_diff(
 
 def _validated_runs(runs: Sequence[EvalRun]) -> list[EvalRun]:
     materialized = list(runs)
+    normalized: list[EvalRun] = []
     seen: set[tuple[str, str]] = set()
     for run in materialized:
+        if not isinstance(run, EvalRun):
+            raise ValueError("runs must contain EvalRun objects")
         for label, value in (
             ("model_id", run.model_id),
             ("task_id", run.task_id),
@@ -179,6 +206,8 @@ def _validated_runs(runs: Sequence[EvalRun]) -> list[EvalRun]:
         ):
             if not isinstance(value, str) or not value.strip():
                 raise ValueError(f"{label} must not be empty")
+        if not isinstance(run.category, str):
+            raise ValueError("category must be a string")
         try:
             if isinstance(run.score, bool) or not isinstance(run.score, (int, float)):
                 raise TypeError
@@ -201,7 +230,17 @@ def _validated_runs(runs: Sequence[EvalRun]) -> list[EvalRun]:
                 f"duplicate run for model={run.model_id!r}, task={run.task_id!r}"
             )
         seen.add(key)
-    return materialized
+        normalized.append(
+            EvalRun(
+                model_id=run.model_id,
+                task_id=run.task_id,
+                metric_name=run.metric_name,
+                score=score,
+                category=run.category,
+                weight=weight,
+            )
+        )
+    return normalized
 
 
 def _group_runs(
@@ -247,7 +286,8 @@ def aggregate(
 ) -> list[LeaderboardRow]:
     """Aggregate runs into rows sorted by mean score, then model id."""
     checked = _validated_runs(runs)
-    _validate_bootstrap(b, alpha)
+    alpha_value = _validate_bootstrap(b, alpha)
+    seed_value = _validate_seed(seed)
     if not checked:
         return []
     by_task, by_model = _group_runs(checked)
@@ -257,7 +297,9 @@ def aggregate(
         task_map = by_model[model_id]
         scores = _ordered_scores(task_map)
         mean_score = sum(scores) / len(scores)
-        mean_ci_lo, mean_ci_hi = bootstrap_mean_ci(scores, b=b, alpha=alpha, seed=seed)
+        mean_ci_lo, mean_ci_hi = bootstrap_mean_ci(
+            scores, b=b, alpha=alpha_value, seed=seed_value
+        )
         category_scores: dict[str, list[float]] = {}
         for task_id in sorted(task_map):
             category = task_map[task_id].category
@@ -290,7 +332,8 @@ def pairwise_diffs(
 ) -> list[PairwiseDiff]:
     """Paired differences on shared tasks, in leaderboard order."""
     checked = _validated_runs(runs)
-    _validate_bootstrap(b, alpha)
+    alpha_value = _validate_bootstrap(b, alpha)
+    seed_value = _validate_seed(seed)
     if not checked:
         return []
     _, by_model = _group_runs(checked)
@@ -308,7 +351,9 @@ def pairwise_diffs(
             if len(shared) < 2:
                 continue
             differences = [tasks_a[task_id].score - tasks_b[task_id].score for task_id in shared]
-            ci_lo, ci_hi = _bootstrap_interval(differences, b, alpha, seed)
+            ci_lo, ci_hi = _bootstrap_interval(
+                differences, b, alpha_value, seed_value
+            )
             pairs.append(
                 PairwiseDiff(
                     model_a=model_a,
@@ -330,14 +375,17 @@ def build_report(
     seed: int | None = None,
 ) -> LeaderboardReport:
     """Build leaderboard rows, pairwise comparisons, and their settings."""
-    rows = aggregate(runs, b=b, alpha=alpha, seed=seed)
-    pairs = pairwise_diffs(runs, b=b, alpha=alpha, seed=seed)
+    materialized = list(runs)
+    alpha_value = _validate_bootstrap(b, alpha)
+    seed_value = _validate_seed(seed)
+    rows = aggregate(materialized, b=b, alpha=alpha_value, seed=seed_value)
+    pairs = pairwise_diffs(materialized, b=b, alpha=alpha_value, seed=seed_value)
     return LeaderboardReport(
         rows=tuple(rows),
         pairwise=tuple(pairs),
-        alpha=alpha,
+        alpha=alpha_value,
         b=b,
-        seed=seed,
+        seed=seed_value,
     )
 
 
@@ -347,7 +395,7 @@ def _ci_label(alpha: float) -> str:
 
 def _markdown_model(model_id: str) -> str:
     cleaned = " ".join(model_id.split())
-    return cleaned[:MODEL_COLUMN_WIDTH].replace("|", r"\|")
+    return cleaned[:MODEL_COLUMN_WIDTH].replace("\\", "\\\\").replace("|", r"\|")
 
 
 def render_markdown(rows: Sequence[LeaderboardRow], alpha: float = DEFAULT_ALPHA) -> str:

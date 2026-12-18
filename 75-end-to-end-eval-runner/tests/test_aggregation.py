@@ -111,6 +111,39 @@ def test_aggregate_rejects_invalid_runs_and_empty_input() -> None:
         aggregate([EvalRun("a", "t", "exact_match", 1.0)], b=True)  # type: ignore[arg-type]
 
 
+def test_validation_rejects_coerced_scores_categories_and_non_runs() -> None:
+    with pytest.raises(ValueError, match="score"):
+        aggregate([EvalRun("a", "t", "exact_match", True)])  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="weight"):
+        aggregate([EvalRun("a", "t", "exact_match", 0.5, weight="1.0")])  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="category"):
+        aggregate([EvalRun("a", "t", "exact_match", 0.5, ["math"])])  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="EvalRun"):
+        aggregate([None])  # type: ignore[list-item]
+
+
+def test_bootstrap_score_vector_rejects_non_numeric_values() -> None:
+    with pytest.raises(ValueError, match="numeric"):
+        bootstrap_mean_ci(["0.5"])  # type: ignore[list-item]
+    with pytest.raises(ValueError, match="numeric"):
+        bootstrap_mean_ci([True])  # type: ignore[list-item]
+
+
+def test_build_report_materializes_generator_and_normalizes_settings() -> None:
+    runs = _runs()
+    report = build_report(iter(runs), b=20, alpha="0.05", seed=7)  # type: ignore[arg-type]
+    assert report.alpha == 0.05
+    assert report.seed == 7
+    assert len(report.rows) == 3
+    assert len(report.pairwise) == 1
+    with pytest.raises(ValueError, match="seed"):
+        build_report(runs, b=20, seed="7")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="seed"):
+        build_report(runs, b=20, seed=-1)
+    with pytest.raises(ValueError, match="alpha"):
+        build_report(runs, b=20, alpha=None)  # type: ignore[arg-type]
+
+
 def test_markdown_tables_include_rank_truncation_and_escaping() -> None:
     rows = aggregate(_runs(), b=20, seed=7)
     table = render_markdown(rows, alpha=0.05)
@@ -123,6 +156,8 @@ def test_markdown_tables_include_rank_truncation_and_escaping() -> None:
     assert "x" * 20 in rendered
     escaped = render_markdown([LeaderboardRow("a|b", 0.5, 0.4, 0.6, 0.5, 2)])
     assert r"a\|b" in escaped
+    backslash = render_markdown([LeaderboardRow(r"a\|b", 0.5, 0.4, 0.6, 0.5, 2)])
+    assert r"a\\\|b" in backslash
 
     pairs = pairwise_diffs(_runs(), b=20, seed=7)
     pair_table = render_pairwise_markdown(pairs)

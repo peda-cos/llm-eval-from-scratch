@@ -62,6 +62,17 @@ class BadReturnAdapter:
         return "not a generation"  # type: ignore[return-value]
 
 
+class CountingAdapter:
+    model_id = "counting"
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def generate(self, prompt: str, task: TaskSpec) -> Generation:
+        self.calls += 1
+        return Generation(text=task["targets"][0], confidence=0.9)
+
+
 class ConfidenceAdapter:
     model_id = "confidence"
 
@@ -203,6 +214,42 @@ def test_validation_and_adapter_failures_are_structured() -> None:
 
     with pytest.raises(RunnerError, match="must return Generation"):
         run_eval([BadReturnAdapter()], [task], parallel=False)
+
+
+def test_runner_rejects_non_dict_and_duplicate_tasks_before_generation() -> None:
+    adapter = CountingAdapter()
+    task = _task("dup", "2")
+    with pytest.raises(RunnerError, match="invalid task") as caught:
+        run_eval([adapter], [None])  # type: ignore[list-item]
+    assert caught.value.stage == "validate"
+    assert caught.value.task_id == ""
+
+    with pytest.raises(RunnerError, match="duplicate task_id") as caught:
+        run_eval([adapter], [task, task], parallel=False)
+    assert caught.value.stage == "validate"
+    assert caught.value.task_id == "dup"
+    assert adapter.calls == 0
+
+
+@pytest.mark.parametrize("bad_timeout", [float("nan"), float("inf"), None, "bad", 0.0, -1.0, True])
+def test_runner_validates_code_timeout(bad_timeout: object) -> None:
+    adapter = CountingAdapter()
+    with pytest.raises(RunnerError, match="code_timeout_s") as caught:
+        run_eval(
+            [adapter],
+            [_task("t1", "2")],
+            parallel=False,
+            code_timeout_s=bad_timeout,  # type: ignore[arg-type]
+        )
+    assert caught.value.stage == "validate"
+    assert adapter.calls == 0
+
+
+def test_runner_rejects_negative_seed() -> None:
+    adapter = CountingAdapter()
+    with pytest.raises(RunnerError, match="seed"):
+        run_eval([adapter], [_task("t1", "2")], parallel=False, seed=-1)
+    assert adapter.calls == 0
 
 
 def test_demo_gate_orders_models_and_calibration() -> None:

@@ -128,6 +128,23 @@ def test_loader_rejects_malformed_json(tmp_path: Path) -> None:
         load_demo_cases(fixture)
 
 
+def test_loader_rejects_deep_json_and_nan_constants(tmp_path: Path) -> None:
+    deep = tmp_path / "deep.jsonl"
+    deep.write_text("[" * 50000 + "]" * 50000 + "\n", encoding="utf-8")
+    with pytest.raises(DemoFixtureError):
+        load_demo_cases(deep)
+
+    nan_fixture = tmp_path / "nan.jsonl"
+    nan_fixture.write_text(
+        '{"task_id":"t","targets":["assert True"],'
+        '"samples":[{"generation":"x","expected_exit":"pass",'
+        '"expected_score":NaN}]}\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(DemoFixtureError, match="invalid JSON"):
+        load_demo_cases(nan_fixture)
+
+
 def test_loader_rejects_a_non_object_record(tmp_path: Path) -> None:
     fixture = tmp_path / "list.jsonl"
     fixture.write_text("[]\n", encoding="utf-8")

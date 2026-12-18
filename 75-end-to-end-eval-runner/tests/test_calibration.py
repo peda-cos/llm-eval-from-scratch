@@ -69,3 +69,13 @@ def test_calibration_rejects_invalid_inputs() -> None:
         CalibrationReport.from_predictions([0.5], [1], bins=True)
     with pytest.raises(ValueError, match="bins"):
         CalibrationReport.from_predictions([0.5], [1], bins=1.5)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="confidences"):
+        CalibrationReport.from_predictions([True], [1])  # type: ignore[list-item]
+    with pytest.raises(ValueError, match="confidences"):
+        CalibrationReport.from_predictions(["0.5"], [1])  # type: ignore[list-item]
+    with pytest.raises(ValueError, match="confidences"):
+        CalibrationReport.from_predictions([None], [1])  # type: ignore[list-item]
+    with pytest.raises(ValueError, match="correct"):
+        CalibrationReport.from_predictions([0.5], ["1"])  # type: ignore[list-item]
+    with pytest.raises(ValueError, match="correct"):
+        CalibrationReport.from_predictions([0.5], [None])  # type: ignore[list-item]

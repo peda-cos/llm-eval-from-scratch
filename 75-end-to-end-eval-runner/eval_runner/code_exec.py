@@ -8,10 +8,13 @@ boundary for untrusted code.
 from __future__ import annotations
 
 import json
+import math
 import os
+import selectors
 import signal
 import subprocess
 import sys
+import time
 from dataclasses import dataclass
 from typing import Final, Literal, Sequence, cast
 
@@ -178,6 +181,16 @@ def _build_child(assertions: Sequence[str]) -> str:
     return child.replace("__TARGETS_JSON__", repr(json.dumps(list(assertions))))
 
 
+def _normalize_timeout(timeout_s: float) -> float:
+    try:
+        requested = float(timeout_s)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("timeout_s must be a finite number") from exc
+    if not math.isfinite(requested):
+        raise ValueError("timeout_s must be a finite number")
+    return min(MAX_TIMEOUT_S, max(MIN_TIMEOUT_S, requested))
+
+
 def _failure(exit_code: ExitCode, total: int, detail: str) -> ExecResult:
     return ExecResult(
         exit_code=exit_code,
@@ -188,22 +201,13 @@ def _failure(exit_code: ExitCode, total: int, detail: str) -> ExecResult:
     )
 
 
-def _kill_process(proc: subprocess.Popen[bytes]) -> None:
-    if proc.poll() is not None:
-        try:
-            proc.wait(timeout=1.0)
-        except subprocess.TimeoutExpired:
-            pass
-        return
+def _kill_process(proc: subprocess.Popen[bytes], pgid: int) -> None:
     if os.name == "posix":
         try:
-            os.killpg(proc.pid, signal.SIGKILL)
+            os.killpg(pgid, signal.SIGKILL)
         except (ProcessLookupError, PermissionError):
-            try:
-                proc.kill()
-            except ProcessLookupError:
-                pass
-    else:
+            pass
+    if proc.poll() is None:
         try:
             proc.kill()
         except ProcessLookupError:
@@ -215,18 +219,28 @@ def _kill_process(proc: subprocess.Popen[bytes]) -> None:
             proc.kill()
         except ProcessLookupError:
             pass
+        try:
+            proc.wait(timeout=1.0)
+        except subprocess.TimeoutExpired:
+            pass
 
 
 def _parse_envelope(output: str) -> dict[str, object] | None:
-    marker_index = output.rfind(RESULT_MARKER)
-    if marker_index < 0:
-        return None
-    start = marker_index + len(RESULT_MARKER)
-    try:
-        payload, _ = json.JSONDecoder().raw_decode(output, start)
-    except json.JSONDecodeError:
-        return None
-    return cast(dict[str, object], payload) if isinstance(payload, dict) else None
+    decoder = json.JSONDecoder()
+    search_end = len(output)
+    while True:
+        marker_index = output.rfind(RESULT_MARKER, 0, search_end)
+        if marker_index < 0:
+            return None
+        start = marker_index + len(RESULT_MARKER)
+        try:
+            payload, _ = decoder.raw_decode(output, start)
+        except json.JSONDecodeError:
+            search_end = marker_index
+            continue
+        if isinstance(payload, dict):
+            return cast(dict[str, object], payload)
+        search_end = marker_index
 
 
 def _result_from_envelope(payload: dict[str, object], assertions: Sequence[str]) -> ExecResult:
@@ -288,42 +302,100 @@ def run_candidate(
     """Execute candidate code in a fresh interpreter and score its assertions."""
     normalized = _validate_assertions(assertions)
     total = len(normalized)
-    timeout = min(MAX_TIMEOUT_S, max(MIN_TIMEOUT_S, float(timeout_s)))
+    timeout = _normalize_timeout(timeout_s)
     child = _build_child(normalized)
-
-    proc = subprocess.Popen(
-        [sys.executable, "-I", "-c", child],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        bufsize=0,
-        start_new_session=os.name == "posix",
-    )
     try:
-        output, _ = proc.communicate(input=code.encode("utf-8"), timeout=timeout)
-    except subprocess.TimeoutExpired:
-        _kill_process(proc)
-        return _failure("timeout", total, f"timeout after {timeout:.1f}s")
+        payload_bytes = code.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        return _failure(
+            "error", total, f"candidate code is not UTF-8 encodable: {exc}"
+        )
+
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, "-I", "-c", child],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            bufsize=0,
+            start_new_session=os.name == "posix",
+        )
     except OSError as exc:
-        _kill_process(proc)
         return _failure("error", total, f"could not run candidate: {exc}")
+    assert proc.stdin is not None
+    assert proc.stdout is not None
+    pgid = proc.pid
+    deadline = time.monotonic() + timeout
+    selector = selectors.DefaultSelector()
+    completed = False
 
-    if len(output) > OUTPUT_CAP_BYTES:
-        return _failure("error", total, "output overflow")
-    text = output.decode("utf-8", errors="replace")
-    if proc.returncode != 0:
-        tail = text[-300:].strip()
-        detail = f"runner exited with status {proc.returncode}"
-        if tail:
-            detail = f"{detail}: {tail}"
-        return _failure("error", total, detail)
+    try:
+        try:
+            data = payload_bytes
+            while data:
+                written = proc.stdin.write(data)
+                if not written:
+                    break
+                data = data[written:]
+        except OSError:
+            pass
+        finally:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
 
-    payload = _parse_envelope(text)
-    if payload is None:
-        if RESULT_MARKER not in text:
-            return _failure("error", total, "missing result envelope")
-        return _failure("error", total, "malformed result envelope")
-    return _result_from_envelope(payload, normalized)
+        selector.register(proc.stdout, selectors.EVENT_READ)
+        chunks: list[bytes] = []
+        size = 0
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                _kill_process(proc, pgid)
+                return _failure(
+                    "timeout", total, f"timeout after {timeout:.1f}s"
+                )
+            if not selector.select(remaining):
+                continue
+            chunk = os.read(proc.stdout.fileno(), 65536)
+            if not chunk:
+                break
+            size += len(chunk)
+            if size > OUTPUT_CAP_BYTES:
+                _kill_process(proc, pgid)
+                return _failure("error", total, "output overflow")
+            chunks.append(chunk)
+
+        wait_remaining = deadline - time.monotonic()
+        try:
+            proc.wait(timeout=max(wait_remaining, 0.01))
+        except subprocess.TimeoutExpired:
+            _kill_process(proc, pgid)
+            return _failure("timeout", total, f"timeout after {timeout:.1f}s")
+        completed = True
+
+        text = b"".join(chunks).decode("utf-8", errors="replace")
+        if proc.returncode != 0:
+            tail = text[-300:].strip()
+            detail = f"runner exited with status {proc.returncode}"
+            if tail:
+                detail = f"{detail}: {tail}"
+            return _failure("error", total, detail)
+
+        payload = _parse_envelope(text)
+        if payload is None:
+            if RESULT_MARKER not in text:
+                return _failure("error", total, "missing result envelope")
+            return _failure("error", total, "malformed result envelope")
+        return _result_from_envelope(payload, normalized)
+    finally:
+        selector.close()
+        try:
+            proc.stdout.close()
+        except OSError:
+            pass
+        if not completed:
+            _kill_process(proc, pgid)
 
 
 def score_code_exec(

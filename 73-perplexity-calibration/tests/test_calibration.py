@@ -170,6 +170,12 @@ def test_invalid_calibration_inputs_are_rejected() -> None:
             expected_calibration_error([0.5], [1], bins=bad_bins)  # type: ignore[arg-type]
     with pytest.raises(ValueError):
         reliability_diagram([[0.5]], [1])
+    with pytest.raises(ValueError):
+        expected_calibration_error([True], [1])  # type: ignore[list-item]
+    with pytest.raises(ValueError):
+        expected_calibration_error(["0.5"], [1])  # type: ignore[list-item]
+    with pytest.raises(ValueError):
+        expected_calibration_error([0.5], ["1"])  # type: ignore[list-item]
 
 
 def test_empty_calibration_metrics_are_zero_without_warning() -> None:

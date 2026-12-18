@@ -178,3 +178,40 @@ def test_win_rate_helper_accepts_the_spec_shape() -> None:
     assert win_rate("a", by_task, {"a", "b"}) == 0.5
     assert win_rate("b", by_task, {"a", "b"}) == 0.5
     assert win_rate("missing", by_task, {"a", "b"}) == 0.0
+
+
+def test_validation_rejects_coerced_scores_categories_and_non_runs() -> None:
+    with pytest.raises(ValueError, match="score"):
+        aggregate([make_run("m", "t", "0.5")])  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="score"):
+        aggregate([make_run("m", "t", True)])  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="weight"):
+        aggregate([make_run("m", "t", 0.5, weight="1.0")])  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="weight"):
+        aggregate([make_run("m", "t", 0.5, weight=True)])  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="category"):
+        aggregate([make_run("m", "t", 0.5, category=["math"])])  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="EvalRun"):
+        aggregate([None])  # type: ignore[list-item]
+
+
+def test_build_report_materializes_generator_and_normalizes_settings() -> None:
+    runs = [
+        make_run("a", "t1", 0.9),
+        make_run("a", "t2", 0.7),
+        make_run("b", "t1", 0.6),
+        make_run("b", "t2", 0.8),
+    ]
+
+    report = build_report(iter(runs), b=20, alpha="0.05", seed=7)  # type: ignore[arg-type]
+
+    assert report.alpha == 0.05
+    assert report.seed == 7
+    assert len(report.rows) == 2
+    assert len(report.pairwise) == 1
+    with pytest.raises(ValueError, match="seed"):
+        build_report(runs, b=20, seed="7")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="seed"):
+        build_report(runs, b=20, seed=-1)
+    with pytest.raises(ValueError, match="alpha"):
+        build_report(runs, b=20, alpha=None)  # type: ignore[arg-type]

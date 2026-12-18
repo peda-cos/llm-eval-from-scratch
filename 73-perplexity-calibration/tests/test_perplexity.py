@@ -56,3 +56,12 @@ def test_malformed_counts_and_shapes_are_rejected() -> None:
 
 def test_certain_tokens_have_perplexity_one() -> None:
     assert perplexity([0.0] * 20, [20]) == 1.0
+
+
+def test_large_finite_nll_returns_infinite_perplexity() -> None:
+    assert math.isinf(perplexity([710.0], [1]))
+
+
+def test_int64_count_sum_overflow_is_rejected() -> None:
+    with pytest.raises(ValueError, match="token_counts sum"):
+        perplexity([1.0], [2**62, 2**62, 2**62, 2**62, 1])

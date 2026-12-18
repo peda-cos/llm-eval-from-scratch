@@ -30,18 +30,37 @@ def _validate_bins(bins: int) -> int:
 def _validated_predictions(
     confidences: Sequence[float], correct: Sequence[bool | int | float]
 ) -> tuple[list[float], list[float]]:
-    p_values = [float(value) for value in confidences]
-    y_values = [float(value) for value in correct]
+    p_values: list[float] = []
+    for value in confidences:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError("confidences must be finite values in [0, 1]")
+        try:
+            numeric = float(value)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("confidences must be finite values in [0, 1]") from exc
+        if not math.isfinite(numeric) or not 0.0 <= numeric <= 1.0:
+            raise ValueError("confidences must be finite values in [0, 1]")
+        p_values.append(numeric)
+
+    y_values: list[float] = []
+    for value in correct:
+        if isinstance(value, bool):
+            numeric = float(value)
+        elif isinstance(value, (int, float)):
+            try:
+                numeric = float(value)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError("correct entries must be 0 or 1") from exc
+        else:
+            raise ValueError("correct entries must be 0 or 1")
+        if numeric not in (0.0, 1.0):
+            raise ValueError("correct entries must be 0 or 1")
+        y_values.append(numeric)
+
     if not p_values:
         raise ValueError("confidences and correct must not be empty")
     if len(p_values) != len(y_values):
         raise ValueError("confidences and correct must have the same length")
-    for value in p_values:
-        if not math.isfinite(value) or not 0.0 <= value <= 1.0:
-            raise ValueError("confidences must be finite values in [0, 1]")
-    for value in y_values:
-        if value not in (0.0, 1.0):
-            raise ValueError("correct entries must be 0 or 1")
     return p_values, y_values
 
 

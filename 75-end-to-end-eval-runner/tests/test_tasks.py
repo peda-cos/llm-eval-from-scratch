@@ -127,6 +127,13 @@ def test_few_shot_limits_and_shape() -> None:
     errors = validate_task(task)
     assert "invalid_few_shot_examples" in {error.rule for error in errors}
 
+    task["few_shot_examples"] = [{"prompt": "", "completion": ""}]
+    errors = validate_task(task)
+    assert [error.rule for error in errors] == [
+        "invalid_few_shot_examples",
+        "invalid_few_shot_examples",
+    ]
+
 
 def test_render_and_all_post_process_rules() -> None:
     task = load_fixtures()[0]
@@ -160,3 +167,46 @@ def test_prompt_and_target_validation() -> None:
     assert "invalid_targets" in {error.rule for error in validate_task(task)}
 
     assert validate_task("not-an-object")[0].rule == "record_not_object"
+
+    task = _base_task()
+    task["prompt"] = "\nQuestion: 1 + 1\nAnswer:"
+    assert "invalid_prompt" in {error.rule for error in validate_task(task)}
+
+    task = _base_task()
+    task["prompt"] = "Question: 1 + 1\r\n\r\nAnswer:"
+    assert "invalid_prompt" in {error.rule for error in validate_task(task)}
+
+    task = _base_task()
+    task["targets"] = [""]
+    assert "invalid_targets" in {error.rule for error in validate_task(task)}
+
+    task = _base_task()
+    task["category"] = "mcq"
+    task["metric_name"] = "f1"
+    task["post_process"] = "extract_letter"
+    task["targets"] = ["A", "B"]
+    errors = validate_task(task)
+    assert {(error.rule, error.field) for error in errors} == {
+        ("metric_category_mismatch", "metric_name"),
+        ("invalid_mcq_targets", "targets"),
+    }
+
+
+def test_validate_file_rejects_nonstandard_and_deep_json_and_continues(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "strict.jsonl"
+    valid = json.dumps(_base_task())
+    nan_line = json.dumps(dict(_base_task(), task_id="nan_task", metadata={"x": float("nan")}))
+    deep_line = "[" * 50000 + "]" * 50000
+    path.write_text(
+        "\n".join([nan_line, deep_line, valid]) + "\n",
+        encoding="utf-8",
+    )
+
+    tasks, errors = validate_file(path)
+
+    assert [task["task_id"] for task in tasks] == ["unit_001"]
+    assert len(errors) == 2
+    assert errors[0].rule == "parse_error"
+    assert errors[1].rule in {"parse_error", "record_not_object"}

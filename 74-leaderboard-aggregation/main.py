@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import math
+import operator
 import sys
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -122,10 +123,28 @@ def _pair_dict(pair: PairwiseDiff) -> dict[str, object]:
 
 def _validate_alpha(alpha: float) -> float:
     """Return alpha as a float, requiring a finite value in (0, 1)."""
-    value = float(alpha)
+    try:
+        value = float(alpha)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("alpha must be a finite number in (0, 1)") from exc
     if not math.isfinite(value) or not 0.0 < value < 1.0:
         raise ValueError("alpha must be a finite number in (0, 1)")
     return value
+
+
+def _validate_seed(seed: int | None) -> int | None:
+    """Return a non-negative Python int seed, or None."""
+    if seed is None:
+        return None
+    if isinstance(seed, bool):
+        raise ValueError("seed must be a non-negative integer or None")
+    try:
+        value = operator.index(seed)
+    except TypeError as exc:
+        raise ValueError("seed must be a non-negative integer or None") from exc
+    if value < 0:
+        raise ValueError("seed must be a non-negative integer or None")
+    return int(value)
 
 
 def _validate_bootstrap(b: int, alpha: float) -> float:
@@ -136,12 +155,15 @@ def _validate_bootstrap(b: int, alpha: float) -> float:
 
 
 def _score_vector(values: ArrayLike, name: str) -> FloatArray:
-    """Convert a one-dimensional score sequence to validated float64 values."""
-    array = np.asarray(values, dtype=np.float64)
-    if array.ndim != 1:
+    """Convert a one-dimensional numeric score sequence to float64 values."""
+    raw = np.asarray(values)
+    if raw.ndim != 1:
         raise ValueError(f"{name} must be one-dimensional")
-    if array.size == 0:
+    if raw.size == 0:
         raise ValueError(f"{name} must contain at least one value")
+    if raw.dtype.kind not in "iuf":
+        raise ValueError(f"{name} must contain numeric values")
+    array = raw.astype(np.float64)
     if not bool(np.all(np.isfinite(array))):
         raise ValueError(f"{name} must be finite")
     if bool(np.any((array < 0.0) | (array > 1.0))):
@@ -162,7 +184,8 @@ def _percentile_interval(
 ) -> tuple[float, float]:
     """Return the alpha percentile bootstrap interval for the mean."""
     alpha_value = _validate_bootstrap(b, alpha)
-    bootstrap_means = _bootstrap_means(values, b, seed)
+    seed_value = _validate_seed(seed)
+    bootstrap_means = _bootstrap_means(values, b, seed_value)
     lo, hi = np.quantile(
         bootstrap_means,
         [alpha_value / 2.0, 1.0 - alpha_value / 2.0],
@@ -206,10 +229,13 @@ def bootstrap_pairwise_diff(
 
 
 def _validated_runs(runs: Sequence[EvalRun]) -> list[EvalRun]:
-    """Validate every run at the aggregation trust boundary."""
+    """Validate every run and return normalized copies."""
     materialized = list(runs)
+    normalized: list[EvalRun] = []
     seen: set[tuple[str, str]] = set()
     for run in materialized:
+        if not isinstance(run, EvalRun):
+            raise ValueError("runs must contain EvalRun objects")
         for label, value in (
             ("model_id", run.model_id),
             ("task_id", run.task_id),
@@ -217,7 +243,11 @@ def _validated_runs(runs: Sequence[EvalRun]) -> list[EvalRun]:
         ):
             if not isinstance(value, str) or not value.strip():
                 raise ValueError(f"{label} must not be empty")
+        if not isinstance(run.category, str):
+            raise ValueError("category must be a string")
         try:
+            if isinstance(run.score, bool) or not isinstance(run.score, (int, float)):
+                raise TypeError
             score = float(run.score)
         except (TypeError, ValueError) as exc:
             raise ValueError("score must be a finite number in [0, 1]") from exc
@@ -226,6 +256,8 @@ def _validated_runs(runs: Sequence[EvalRun]) -> list[EvalRun]:
                 f"score must be finite and in [0, 1], got {run.score!r}"
             )
         try:
+            if isinstance(run.weight, bool) or not isinstance(run.weight, (int, float)):
+                raise TypeError
             weight = float(run.weight)
         except (TypeError, ValueError) as exc:
             raise ValueError("weight must be a finite positive number") from exc
@@ -237,7 +269,17 @@ def _validated_runs(runs: Sequence[EvalRun]) -> list[EvalRun]:
                 f"duplicate run for model={run.model_id!r}, task={run.task_id!r}"
             )
         seen.add(key)
-    return materialized
+        normalized.append(
+            EvalRun(
+                model_id=run.model_id,
+                task_id=run.task_id,
+                metric_name=run.metric_name,
+                score=score,
+                category=run.category,
+                weight=weight,
+            )
+        )
+    return normalized
 
 
 def _group_runs(
@@ -298,7 +340,8 @@ def aggregate(
     deliberately ignored. The per-model CI resamples that model's tasks.
     """
     checked = _validated_runs(runs)
-    _validate_bootstrap(b, alpha)
+    alpha_value = _validate_bootstrap(b, alpha)
+    seed_value = _validate_seed(seed)
     if not checked:
         return []
     by_task, by_model = _group_runs(checked)
@@ -309,7 +352,7 @@ def aggregate(
         scores = _ordered_scores(task_map)
         mean_score = float(scores.mean())
         mean_ci_lo, mean_ci_hi = bootstrap_mean_ci(
-            scores, b=b, alpha=alpha, seed=seed
+            scores, b=b, alpha=alpha_value, seed=seed_value
         )
         category_scores: dict[str, list[float]] = {}
         for task_id in sorted(task_map):
@@ -350,7 +393,8 @@ def pairwise_diffs(
     overstate certainty. Intervals are marginal per comparison.
     """
     checked = _validated_runs(runs)
-    _validate_bootstrap(b, alpha)
+    alpha_value = _validate_bootstrap(b, alpha)
+    seed_value = _validate_seed(seed)
     if not checked:
         return []
     _, by_model = _group_runs(checked)
@@ -374,7 +418,9 @@ def pairwise_diffs(
                 ],
                 dtype=np.float64,
             )
-            ci_lo, ci_hi = _percentile_interval(differences, b, alpha, seed)
+            ci_lo, ci_hi = _percentile_interval(
+                differences, b, alpha_value, seed_value
+            )
             pairs.append(
                 PairwiseDiff(
                     model_a=model_a,
@@ -396,14 +442,17 @@ def build_report(
     seed: int | None = None,
 ) -> LeaderboardReport:
     """Build the rows, pairwise comparisons, and settings for one report."""
-    rows = aggregate(runs, b=b, alpha=alpha, seed=seed)
-    pairs = pairwise_diffs(runs, b=b, alpha=alpha, seed=seed)
+    materialized = list(runs)
+    alpha_value = _validate_bootstrap(b, alpha)
+    seed_value = _validate_seed(seed)
+    rows = aggregate(materialized, b=b, alpha=alpha_value, seed=seed_value)
+    pairs = pairwise_diffs(materialized, b=b, alpha=alpha_value, seed=seed_value)
     return LeaderboardReport(
         rows=tuple(rows),
         pairwise=tuple(pairs),
-        alpha=alpha,
+        alpha=alpha_value,
         b=b,
-        seed=seed,
+        seed=seed_value,
     )
 
 
@@ -414,7 +463,7 @@ def _ci_label(alpha: float) -> str:
 def _markdown_model(model_id: str) -> str:
     """Normalize, truncate to 20 characters, and escape table separators."""
     cleaned = " ".join(model_id.split())
-    return cleaned[:MODEL_COLUMN_WIDTH].replace("|", r"\|")
+    return cleaned[:MODEL_COLUMN_WIDTH].replace("\\", "\\\\").replace("|", r"\|")
 
 
 def render_markdown(

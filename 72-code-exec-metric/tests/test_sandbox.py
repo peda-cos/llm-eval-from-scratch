@@ -1,4 +1,5 @@
 import math
+import os
 import time
 
 import pytest
@@ -170,6 +171,84 @@ def test_stdout_noise_and_atexit_trailing_output_do_not_break_parsing() -> None:
 
     assert result.exit_code == "pass"
     assert result.score == 1.0
+
+
+def test_marker_inside_assertion_detail_does_not_break_envelope() -> None:
+    result = run_candidate(
+        "x = 1",
+        ["assert x == 1", 'raise ValueError("__code_exec_result__: boom")'],
+    )
+
+    assert result.exit_code == "assertion_fail"
+    assert result.score == 0.5
+    assert result.passed == 1
+    assert result.total == 2
+    assert result.assertions[1].passed is False
+
+
+def test_marker_in_atexit_output_does_not_hide_real_envelope() -> None:
+    code = (
+        "import atexit\n"
+        f"atexit.register(lambda: print({RESULT_MARKER + 'not-json'!r}))\n"
+        "def add(a, b):\n"
+        "    return a + b\n"
+    )
+
+    result = run_candidate(code, ["assert add(1, 2) == 3"])
+
+    assert result.exit_code == "pass"
+    assert result.score == 1.0
+
+
+def test_unpaired_surrogate_code_is_normalized() -> None:
+    result = run_candidate("x = '\ud800'", ["assert True"])
+
+    assert result.exit_code == "error"
+    assert result.score == 0.0
+    assert "UTF-8" in result.detail
+
+
+def test_infinite_output_is_killed_before_timeout() -> None:
+    started = time.monotonic()
+    result = run_candidate(
+        "import os\nwhile True:\n    os.write(1, b'x' * 8192)\n",
+        ["assert True"],
+        2.0,
+    )
+
+    assert result.exit_code == "error"
+    assert result.detail == "output overflow"
+    assert time.monotonic() - started < 1.5
+
+
+@pytest.mark.skipif(os.name != "posix", reason="process-group test is POSIX-only")
+def test_timeout_kills_forked_descendant_holding_stdout(tmp_path) -> None:
+    pid_path = tmp_path / "descendant.pid"
+    code = (
+        "import os, time\n"
+        "pid = os.fork()\n"
+        "if pid == 0:\n"
+        f"    with open({str(pid_path)!r}, 'w') as handle:\n"
+        "        handle.write(str(os.getpid()))\n"
+        "    time.sleep(30)\n"
+        "    os._exit(0)\n"
+    )
+
+    result = run_candidate(code, ["assert True"], 0.3)
+
+    assert result.exit_code == "timeout"
+    assert pid_path.exists()
+    descendant_pid = int(pid_path.read_text(encoding="utf-8"))
+    deadline = time.monotonic() + 1.0
+    alive = True
+    while time.monotonic() < deadline:
+        try:
+            os.kill(descendant_pid, 0)
+        except ProcessLookupError:
+            alive = False
+            break
+        time.sleep(0.05)
+    assert alive is False
 
 
 def test_targets_with_quotes_newlines_and_non_ascii_round_trip() -> None:

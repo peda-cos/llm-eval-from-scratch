@@ -194,6 +194,8 @@ def test_combined_post_process_is_rejected(
         "Question: 1 + 1 \nAnswer:",
         "Question: 1 + 1\nAnswer:\n",
         "Question: 1 + 1\n\nAnswer:",
+        "\nQuestion: 1 + 1\nAnswer:",
+        "Question: 1 + 1\r\n\r\nAnswer:",
         7,
     ],
 )
@@ -207,7 +209,7 @@ def test_invalid_prompt_variants(
     ]
 
 
-@pytest.mark.parametrize("targets", [[], "x", [1], [None]])
+@pytest.mark.parametrize("targets", [[], "x", [1], [None], [""], ["   "]])
 def test_invalid_targets(
     task_factory: Callable[..., dict[str, Any]], targets: object
 ) -> None:
@@ -240,6 +242,19 @@ def test_invalid_few_shot_examples(
 
     assert [(error.rule, error.field) for error in errors] == [
         ("invalid_few_shot_examples", field)
+    ]
+
+
+def test_invalid_few_shot_pair_reports_both_fields(
+    task_factory: Callable[..., dict[str, Any]],
+) -> None:
+    errors = validate_task(
+        task_factory(few_shot_examples=[{"prompt": "", "completion": ""}])
+    )
+
+    assert [(error.rule, error.field) for error in errors] == [
+        ("invalid_few_shot_examples", "few_shot_examples[0]"),
+        ("invalid_few_shot_examples", "few_shot_examples[0]"),
     ]
 
 
@@ -390,7 +405,7 @@ def test_all_legal_category_pairs_accepted(
     assert validate_task(task_factory(**overrides)) == []
 
 
-@pytest.mark.parametrize("targets", [["A", "B"], ["F"], ["a"], [""]])
+@pytest.mark.parametrize("targets", [["A", "B"], ["F"], ["a"]])
 def test_mcq_requires_single_a_to_e_target(
     task_factory: Callable[..., dict[str, Any]], targets: list[str]
 ) -> None:
@@ -405,6 +420,40 @@ def test_mcq_requires_single_a_to_e_target(
     assert [(error.rule, error.field) for error in errors] == [
         ("invalid_mcq_targets", "targets")
     ]
+
+
+def test_empty_mcq_target_is_reported_as_invalid_targets(
+    task_factory: Callable[..., dict[str, Any]],
+) -> None:
+    errors = validate_task(
+        task_factory(
+            category="mcq",
+            targets=[""],
+            post_process="extract_letter",
+        )
+    )
+
+    assert [(error.rule, error.field) for error in errors] == [
+        ("invalid_targets", "targets")
+    ]
+
+
+def test_mcq_targets_are_checked_even_with_wrong_metric(
+    task_factory: Callable[..., dict[str, Any]],
+) -> None:
+    errors = validate_task(
+        task_factory(
+            category="mcq",
+            metric_name="f1",
+            targets=["A", "B"],
+            post_process="extract_letter",
+        )
+    )
+
+    assert {(error.rule, error.field) for error in errors} == {
+        ("metric_category_mismatch", "metric_name"),
+        ("invalid_mcq_targets", "targets"),
+    }
 
 
 @pytest.mark.parametrize("letter", ["A", "B", "C", "D", "E"])
@@ -449,3 +498,33 @@ def test_load_fixtures_raises_on_bad_fixture() -> None:
         load_fixtures(BAD_FIXTURE)
 
     assert len(excinfo.value.errors) == 16
+
+
+def test_validate_file_rejects_nonstandard_and_deep_json_and_continues(
+    tmp_path: Path, task_factory: Callable[..., dict[str, Any]]
+) -> None:
+    path = tmp_path / "strict.jsonl"
+    valid = json.dumps(task_factory(task_id="valid_after"))
+    nan_line = json.dumps(
+        task_factory(task_id="nan_task", metadata={"confidence": float("nan")})
+    )
+    deep_line = "[" * 50000 + "]" * 50000
+    huge_int_line = (
+        '{"task_id":"huge","category":"arithmetic",'
+        '"prompt":"Question: 1 + 1\\nAnswer:","targets":["2"],'
+        '"metric_name":"exact_match","post_process":"none",'
+        '"metadata":{"n":' + "9" * 5000 + "}}"
+    )
+    path.write_text(
+        "\n".join([nan_line, deep_line, huge_int_line, valid]) + "\n",
+        encoding="utf-8",
+    )
+
+    tasks, errors = validate_file(path)
+
+    assert [task["task_id"] for task in tasks] == ["valid_after"]
+    assert len(errors) == 3
+    assert errors[0].rule == "parse_error"
+    assert errors[1].rule in {"parse_error", "record_not_object"}
+    assert errors[2].rule == "parse_error"
+    assert [error.line for error in errors] == [1, 2, 3]

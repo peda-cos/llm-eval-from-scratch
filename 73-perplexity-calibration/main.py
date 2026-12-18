@@ -23,12 +23,17 @@ IntArray = NDArray[np.int64]
 ReliabilityData = tuple[FloatArray, FloatArray, IntArray]
 
 
-def _float_vector(values: ArrayLike, name: str) -> FloatArray:
-    """Convert a one-dimensional array-like to float64 without guessing shape."""
-    array = np.asarray(values, dtype=np.float64)
-    if array.ndim != 1:
+def _float_vector(
+    values: ArrayLike, name: str, *, allow_bool: bool = False
+) -> FloatArray:
+    """Convert a one-dimensional numeric array-like to float64."""
+    raw = np.asarray(values)
+    if raw.ndim != 1:
         raise ValueError(f"{name} must be one-dimensional")
-    return array
+    allowed_kinds = "iufb" if allow_bool else "iuf"
+    if raw.dtype.kind not in allowed_kinds:
+        raise ValueError(f"{name} must contain numeric values")
+    return raw.astype(np.float64)
 
 
 def _validated_nll(neg_log_probs: ArrayLike) -> FloatArray:
@@ -80,7 +85,7 @@ class PerplexityResult:
         """
         nll = _validated_nll(neg_log_probs)
         counts = _validated_token_counts(token_counts)
-        total_tokens = int(counts.sum())
+        total_tokens = sum(int(count) for count in counts)
         if total_tokens != int(nll.size):
             raise ValueError(
                 f"token_counts sum to {total_tokens}, "
@@ -95,8 +100,12 @@ class PerplexityResult:
                 total_tokens=0,
             )
         mean_nll = total_nll / total_tokens
+        try:
+            ppl = math.exp(mean_nll)
+        except OverflowError:
+            ppl = float("inf")
         return cls(
-            perplexity=math.exp(mean_nll),
+            perplexity=ppl,
             mean_nll=mean_nll,
             total_nll=total_nll,
             total_tokens=total_tokens,
@@ -118,7 +127,7 @@ def _calibration_vectors(
 ) -> tuple[FloatArray, FloatArray]:
     """Validate one confidence and one binary correctness value per prediction."""
     p = _float_vector(confidences, "confidences")
-    y = _float_vector(correct, "correct")
+    y = _float_vector(correct, "correct", allow_bool=True)
     if p.size != y.size:
         raise ValueError("confidences and correct must have the same length")
     if not bool(np.all(np.isfinite(p))):

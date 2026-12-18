@@ -167,7 +167,7 @@ class EvalReport:
 
 
 def _model_cell(model_id: str) -> str:
-    return " ".join(model_id.split())[:20].replace("|", r"\|")
+    return " ".join(model_id.split())[:20].replace("\\", "\\\\").replace("|", r"\|")
 
 
 def _correct_from_score(metric_name: str, score: float) -> bool:
@@ -204,15 +204,27 @@ def _validate_tasks(tasks: Sequence[TaskSpec]) -> list[TaskSpec]:
     materialized = list(tasks)
     if not materialized:
         raise RunnerError("validate", "at least one task is required")
+    seen: dict[str, int] = {}
     for index, task in enumerate(materialized, start=1):
         errors = validate_task(task, line=index)
         if errors:
             first = errors[0]
+            task_id = (
+                str(task.get("task_id", "")) if isinstance(task, dict) else ""
+            )
             raise RunnerError(
                 "validate",
                 f"invalid task {index}: {first.rule} ({first.field}): {first.message}",
-                task_id=str(task.get("task_id", "")),
+                task_id=task_id,
             )
+        task_id = task["task_id"]
+        if task_id in seen:
+            raise RunnerError(
+                "validate",
+                f"duplicate task_id {task_id!r} (first at task {seen[task_id]})",
+                task_id=task_id,
+            )
+        seen[task_id] = index
     return materialized
 
 
@@ -221,6 +233,7 @@ def _validate_options(
     workers: int | None,
     bootstrap_samples: int,
     seed: int,
+    code_timeout_s: float,
     task_count: int,
 ) -> int:
     if not isinstance(parallel, bool):
@@ -230,8 +243,17 @@ def _validate_options(
         raise RunnerError("validate", "workers must be a positive integer")
     if isinstance(bootstrap_samples, bool) or not isinstance(bootstrap_samples, int) or bootstrap_samples < 1:
         raise RunnerError("validate", "bootstrap_samples must be a positive integer")
-    if isinstance(seed, bool) or not isinstance(seed, int):
-        raise RunnerError("validate", "seed must be an integer")
+    if isinstance(seed, bool) or not isinstance(seed, int) or seed < 0:
+        raise RunnerError("validate", "seed must be a non-negative integer")
+    if (
+        isinstance(code_timeout_s, bool)
+        or not isinstance(code_timeout_s, (int, float))
+        or not math.isfinite(float(code_timeout_s))
+        or float(code_timeout_s) <= 0.0
+    ):
+        raise RunnerError(
+            "validate", "code_timeout_s must be a finite positive number"
+        )
     if not parallel:
         return 1
     return min(requested, task_count)
@@ -376,7 +398,12 @@ def run_eval(
     checked_adapters = _validate_adapters(adapters)
     checked_tasks = _validate_tasks(tasks)
     effective_workers = _validate_options(
-        parallel, workers, bootstrap_samples, seed, len(checked_tasks)
+        parallel,
+        workers,
+        bootstrap_samples,
+        seed,
+        code_timeout_s,
+        len(checked_tasks),
     )
     started = time.perf_counter()
 
