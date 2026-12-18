@@ -2,9 +2,12 @@ from __future__ import annotations
 
 import json
 import math
+import time
+from threading import Barrier, Lock
 
 import pytest
 
+import eval_runner.runner as runner_module
 from eval_runner import Generation, RunnerError, run_eval
 from eval_runner.runner import _correct_from_score
 from eval_runner.tasks import TaskSpec, load_fixtures
@@ -250,6 +253,76 @@ def test_runner_rejects_negative_seed() -> None:
     with pytest.raises(RunnerError, match="seed"):
         run_eval([adapter], [_task("t1", "2")], parallel=False, seed=-1)
     assert adapter.calls == 0
+
+
+class BarrierAdapter:
+    def __init__(self, model_id: str, barrier: Barrier) -> None:
+        self.model_id = model_id
+        self.barrier = barrier
+
+    def generate(self, prompt: str, task: TaskSpec) -> Generation:
+        self.barrier.wait()
+        return Generation(text=task["targets"][0], confidence=0.9)
+
+
+def test_parallel_runs_different_adapters_concurrently() -> None:
+    barrier = Barrier(4, timeout=5.0)
+    adapters = [
+        BarrierAdapter("first", barrier),
+        BarrierAdapter("second", barrier),
+    ]
+    tasks = [_task("t1", "2"), _task("t2", "3")]
+
+    report = run_eval(
+        adapters, tasks, parallel=True, workers=4, bootstrap_samples=20, seed=1
+    )
+
+    assert len(report.results) == 4
+    assert [(r.model_id, r.task_id) for r in report.results] == [
+        ("first", "t1"),
+        ("first", "t2"),
+        ("second", "t1"),
+        ("second", "t2"),
+    ]
+
+
+def test_code_exec_cache_reuses_identical_prediction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    task: TaskSpec = {
+        "task_id": "code_1",
+        "category": "code_exec",
+        "prompt": "Write add(a, b).",
+        "targets": ["assert add(2, 3) == 5"],
+        "metric_name": "code_exec",
+        "post_process": "extract_code_block",
+    }
+    answer = "```python\ndef add(a, b):\n    return a + b\n```"
+    adapters = [
+        ConstantAdapter("one", {"code_1": answer}),
+        ConstantAdapter("two", {"code_1": answer}),
+    ]
+    real_score_code = runner_module.score_code
+    calls = 0
+    calls_lock = Lock()
+
+    def counting_score_code(
+        code: str, assertions: list[str], timeout_s: float
+    ) -> object:
+        nonlocal calls
+        with calls_lock:
+            calls += 1
+        time.sleep(0.05)
+        return real_score_code(code, assertions, timeout_s)
+
+    monkeypatch.setattr(runner_module, "score_code", counting_score_code)
+
+    report = run_eval(
+        adapters, [task], parallel=True, workers=2, bootstrap_samples=20, seed=1
+    )
+
+    assert calls == 1
+    assert [result.score for result in report.results] == [1.0, 1.0]
 
 
 def test_demo_gate_orders_models_and_calibration() -> None:

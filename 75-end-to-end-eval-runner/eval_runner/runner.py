@@ -8,6 +8,7 @@ import time
 from collections.abc import Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
+from threading import Event, Lock
 from typing import Final, Literal
 
 from eval_runner.adapter import Generation, ModelAdapter
@@ -22,7 +23,7 @@ from eval_runner.aggregation import (
     render_pairwise_markdown,
 )
 from eval_runner.calibration import CalibrationReport
-from eval_runner.code_exec import DEFAULT_TIMEOUT_S, score_code
+from eval_runner.code_exec import DEFAULT_TIMEOUT_S, ExecResult, score_code
 from eval_runner.metrics import score as score_text
 from eval_runner.tasks import (
     BINARY_METRICS,
@@ -38,9 +39,56 @@ DEFAULT_BOOTSTRAP_SAMPLES: Final[int] = PUBLIC_BOOTSTRAP_SAMPLES
 DEFAULT_SEED: Final[int] = 7
 DEFAULT_CODE_TIMEOUT_S: Final[float] = DEFAULT_TIMEOUT_S
 DEFAULT_WORKERS: Final[int] = 8
+_CodeExecKey = tuple[str, tuple[str, ...]]
 RunnerStage = Literal[
     "validate", "generate", "score", "aggregate", "calibrate", "gate"
 ]
+
+
+class _CodeExecCache:
+    """Single-flight cache for identical code-execution results within one run."""
+
+    def __init__(self) -> None:
+        self._lock = Lock()
+        self._results: dict[_CodeExecKey, ExecResult] = {}
+        self._pending: dict[_CodeExecKey, Event] = {}
+
+    def score(
+        self, code: str, assertions: Sequence[str], timeout_s: float
+    ) -> ExecResult:
+        key: _CodeExecKey = (code, tuple(assertions))
+        pending = Event()
+        while True:
+            owner = False
+            with self._lock:
+                completed = self._results.get(key)
+                if completed is not None:
+                    return completed
+                existing = self._pending.get(key)
+                if existing is None:
+                    pending = Event()
+                    self._pending[key] = pending
+                    owner = True
+                else:
+                    pending = existing
+            if owner:
+                break
+            pending.wait()
+
+        try:
+            result = score_code(code, key[1], timeout_s)
+        except BaseException:
+            with self._lock:
+                if self._pending.get(key) is pending:
+                    del self._pending[key]
+                pending.set()
+            raise
+        with self._lock:
+            self._results[key] = result
+            if self._pending.get(key) is pending:
+                del self._pending[key]
+            pending.set()
+        return result
 
 
 class RunnerError(RuntimeError):
@@ -237,12 +285,12 @@ def _validate_tasks(tasks: Sequence[TaskSpec]) -> list[TaskSpec]:
 
 
 def _effective_workers(
-    workers: int | None, *, parallel: bool, task_count: int
+    workers: int | None, *, parallel: bool, work_count: int
 ) -> int:
     if not parallel:
         return 1
     requested = DEFAULT_WORKERS if workers is None else workers
-    return min(requested, task_count)
+    return min(requested, work_count)
 
 
 def _validate_options(
@@ -251,7 +299,7 @@ def _validate_options(
     bootstrap_samples: int,
     seed: int,
     code_timeout_s: float,
-    task_count: int,
+    work_count: int,
 ) -> int:
     if not isinstance(parallel, bool):
         raise RunnerError("validate", "parallel must be a boolean")
@@ -278,15 +326,14 @@ def _validate_options(
             "validate", "code_timeout_s must be a finite positive number"
         )
     return _effective_workers(
-        workers, parallel=parallel, task_count=task_count
+        workers, parallel=parallel, work_count=work_count
     )
 
 
 def _generate_and_time(
-    adapter: ModelAdapter, task: TaskSpec
+    adapter: ModelAdapter, task: TaskSpec, prompt: str
 ) -> tuple[Generation, float]:
     task_id = task["task_id"]
-    prompt = render(task)
     started = time.perf_counter()
     try:
         generation = adapter.generate(prompt, task)
@@ -309,13 +356,16 @@ def _generate_and_time(
 
 
 def _score_prediction(
-    generation: Generation, task: TaskSpec, code_timeout_s: float
+    generation: Generation,
+    task: TaskSpec,
+    code_timeout_s: float,
+    code_cache: _CodeExecCache,
 ) -> tuple[str, float, dict[str, object]]:
     prediction = post_process(generation.text, task["post_process"])
     metric_name = task["metric_name"]
     metric_detail: dict[str, object] = {}
     if metric_name == "code_exec":
-        result = score_code(prediction, task["targets"], code_timeout_s)
+        result = code_cache.score(prediction, task["targets"], code_timeout_s)
         score = result.score
         metric_detail = {
             "exit_code": result.exit_code,
@@ -334,13 +384,15 @@ def _score_prediction(
 def _score_one(
     adapter: ModelAdapter,
     task: TaskSpec,
+    prompt: str,
     code_timeout_s: float,
+    code_cache: _CodeExecCache,
 ) -> TaskResult:
     task_id = task["task_id"]
-    generation, duration_s = _generate_and_time(adapter, task)
+    generation, duration_s = _generate_and_time(adapter, task, prompt)
     try:
         prediction, score, metric_detail = _score_prediction(
-            generation, task, code_timeout_s
+            generation, task, code_timeout_s, code_cache
         )
     except ValueError as exc:
         raise RunnerError(
@@ -392,18 +444,29 @@ def _collect_futures(
     return results
 
 
-def _run_adapter_tasks(
-    adapter: ModelAdapter,
+def _run_tasks(
+    adapters: Sequence[ModelAdapter],
     tasks: Sequence[TaskSpec],
+    prompts: Sequence[str],
     parallel: bool,
     workers: int,
     code_timeout_s: float,
+    code_cache: _CodeExecCache,
 ) -> list[TaskResult]:
+    work = [
+        (adapter, task, prompt)
+        for adapter in adapters
+        for task, prompt in zip(tasks, prompts, strict=True)
+    ]
     if not parallel:
-        return [_score_one(adapter, task, code_timeout_s) for task in tasks]
+        return [
+            _score_one(adapter, task, prompt, code_timeout_s, code_cache)
+            for adapter, task, prompt in work
+        ]
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futures = [
-            pool.submit(_score_one, adapter, task, code_timeout_s) for task in tasks
+            pool.submit(_score_one, adapter, task, prompt, code_timeout_s, code_cache)
+            for adapter, task, prompt in work
         ]
         return _collect_futures(futures)
 
@@ -427,21 +490,20 @@ def run_eval(
         bootstrap_samples,
         seed,
         code_timeout_s,
-        len(checked_tasks),
+        len(checked_adapters) * len(checked_tasks),
     )
     started = time.perf_counter()
-
-    results: list[TaskResult] = []
-    for adapter in checked_adapters:
-        results.extend(
-            _run_adapter_tasks(
-                adapter,
-                checked_tasks,
-                parallel,
-                effective_workers,
-                code_timeout_s,
-            )
-        )
+    prompts = [render(task) for task in checked_tasks]
+    code_cache = _CodeExecCache()
+    results = _run_tasks(
+        checked_adapters,
+        checked_tasks,
+        prompts,
+        parallel,
+        effective_workers,
+        code_timeout_s,
+        code_cache,
+    )
 
     model_ids = tuple(adapter.model_id for adapter in checked_adapters)
     runs = [
@@ -461,13 +523,17 @@ def run_eval(
     except ValueError as exc:
         raise RunnerError("aggregate", str(exc)) from exc
 
+    confidences: dict[str, list[float]] = {model_id: [] for model_id in model_ids}
+    correctness: dict[str, list[float]] = {model_id: [] for model_id in model_ids}
+    for result in results:
+        confidences[result.model_id].append(result.confidence)
+        correctness[result.model_id].append(1.0 if result.correct else 0.0)
+
     calibration: dict[str, CalibrationReport] = {}
     for model_id in model_ids:
-        model_results = [result for result in results if result.model_id == model_id]
         try:
             calibration[model_id] = CalibrationReport.from_predictions(
-                [result.confidence for result in model_results],
-                [1.0 if result.correct else 0.0 for result in model_results],
+                confidences[model_id], correctness[model_id]
             )
         except ValueError as exc:
             raise RunnerError("calibrate", str(exc), model_id=model_id) from exc

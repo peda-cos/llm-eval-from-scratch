@@ -10,6 +10,7 @@ from __future__ import annotations
 import math
 import operator
 import random
+from array import array
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Final
@@ -17,6 +18,7 @@ from typing import Final
 PUBLIC_BOOTSTRAP_SAMPLES: Final[int] = 500
 DEFAULT_ALPHA: Final[float] = 0.05
 MODEL_COLUMN_WIDTH: Final[int] = 20
+BOOTSTRAP_CACHE_BYTES: Final[int] = 32 * 1024 * 1024
 
 
 @dataclass(frozen=True, slots=True)
@@ -151,21 +153,73 @@ def _percentile(sorted_values: Sequence[float], q: float) -> float:
     return sorted_values[lower] + (sorted_values[upper] - sorted_values[lower]) * fraction
 
 
+class _BootstrapIndexCache:
+    """Reuse seeded bootstrap indices across intervals with the same length."""
+
+    def __init__(self, b: int, seed: int | None) -> None:
+        self._b = b
+        self._seed = seed
+        self._rows: dict[int, tuple[array[int], ...]] = {}
+        self._bytes = 0
+
+    def samples(self, n: int) -> Sequence[Sequence[int]]:
+        if self._seed is not None:
+            cached = self._rows.get(n)
+            if cached is not None:
+                return cached
+        rng = random.Random(self._seed)
+        typecode = "I" if n <= 0xFFFFFFFF else "Q"
+        rows = tuple(
+            array(typecode, (rng.randrange(n) for _ in range(n)))
+            for _ in range(self._b)
+        )
+        if self._seed is not None:
+            item_size = 4 if typecode == "I" else 8
+            entry_bytes = self._b * n * item_size
+            if self._bytes + entry_bytes <= BOOTSTRAP_CACHE_BYTES:
+                self._rows[n] = rows
+                self._bytes += entry_bytes
+        return rows
+
+
+def _bootstrap_interval_validated(
+    values: Sequence[float],
+    b: int,
+    alpha: float,
+    seed: int | None,
+    bootstrap_cache: _BootstrapIndexCache,
+) -> tuple[float, float]:
+    n = len(values)
+    if n == 1 or min(values) == max(values):
+        mean = sum(values) / n
+        return mean, mean
+    means = [
+        sum(map(values.__getitem__, sample)) / n
+        for sample in bootstrap_cache.samples(n)
+    ]
+    means.sort()
+    return _percentile(means, alpha / 2.0), _percentile(
+        means, 1.0 - alpha / 2.0
+    )
+
+
 def _bootstrap_interval(
-    values: Sequence[float], b: int, alpha: float, seed: int | None
+    values: Sequence[float],
+    b: int,
+    alpha: float,
+    seed: int | None,
+    bootstrap_cache: _BootstrapIndexCache | None = None,
 ) -> tuple[float, float]:
     b_value = _validate_bootstrap_samples(b)
     alpha_value = _validate_alpha(alpha)
     seed_value = _validate_seed(seed)
-    rng = random.Random(seed_value)
-    n = len(values)
-    means = [
-        sum(values[rng.randrange(n)] for _ in range(n)) / n
-        for _ in range(b_value)
-    ]
-    means.sort()
-    return _percentile(means, alpha_value / 2.0), _percentile(
-        means, 1.0 - alpha_value / 2.0
+    cache = (
+        bootstrap_cache
+        if bootstrap_cache is not None
+        else _BootstrapIndexCache(b_value, seed_value)
+    )
+    return _bootstrap_interval_validated(
+        values, b_value, alpha_value, seed_value, cache
     )
 
 
@@ -197,10 +251,9 @@ def bootstrap_pairwise_diff(
 
 
 def _normalized_runs(runs: Sequence[EvalRun]) -> list[EvalRun]:
-    materialized = list(runs)
     normalized: list[EvalRun] = []
     seen: set[tuple[str, str]] = set()
-    for run in materialized:
+    for run in runs:
         if not isinstance(run, EvalRun):
             raise ValueError("runs must contain EvalRun objects")
         for label, value in (
@@ -282,6 +335,29 @@ def win_rate(
     return wins / total if total else 0.0
 
 
+def _win_rates(
+    runs_by_task: Mapping[str, Sequence[EvalRun]],
+    all_models: Collection[str],
+) -> dict[str, float]:
+    wins = {model_id: 0 for model_id in all_models}
+    total = {model_id: 0 for model_id in all_models}
+    for runs in runs_by_task.values():
+        scores = {
+            run.model_id: run.score for run in runs if run.model_id in all_models
+        }
+        if not scores:
+            continue
+        best = max(scores.values())
+        for model_id, score in scores.items():
+            total[model_id] += 1
+            if score >= best:
+                wins[model_id] += 1
+    return {
+        model_id: wins[model_id] / total[model_id] if total[model_id] else 0.0
+        for model_id in all_models
+    }
+
+
 def _category_means(task_map: Mapping[str, EvalRun]) -> dict[str, float]:
     category_scores: dict[str, list[float]] = {}
     for task_id in sorted(task_map):
@@ -296,6 +372,18 @@ def _category_means(task_map: Mapping[str, EvalRun]) -> dict[str, float]:
     }
 
 
+def _scores_and_means(
+    by_model: Mapping[str, Mapping[str, EvalRun]],
+) -> tuple[dict[str, list[float]], dict[str, float]]:
+    scores_by_model: dict[str, list[float]] = {}
+    means: dict[str, float] = {}
+    for model_id, task_map in by_model.items():
+        scores = _ordered_scores(task_map)
+        scores_by_model[model_id] = scores
+        means[model_id] = sum(scores) / len(scores)
+    return scores_by_model, means
+
+
 def _ordered_model_ids(
     by_model: Mapping[str, Mapping[str, EvalRun]],
     means: Mapping[str, float],
@@ -304,28 +392,29 @@ def _ordered_model_ids(
 
 
 def _aggregate_normalized(
-    by_task: Mapping[str, Sequence[EvalRun]],
     by_model: Mapping[str, Mapping[str, EvalRun]],
+    scores_by_model: Mapping[str, Sequence[float]],
+    means: Mapping[str, float],
+    win_rates: Mapping[str, float],
     b: int,
     alpha: float,
     seed: int | None,
+    bootstrap_cache: _BootstrapIndexCache,
 ) -> list[LeaderboardRow]:
-    all_models = frozenset(by_model)
     rows: list[LeaderboardRow] = []
     for model_id in sorted(by_model):
         task_map = by_model[model_id]
-        scores = _ordered_scores(task_map)
-        mean_score = sum(scores) / len(scores)
-        mean_ci_lo, mean_ci_hi = bootstrap_mean_ci(
-            scores, b=b, alpha=alpha, seed=seed
+        scores = scores_by_model[model_id]
+        mean_ci_lo, mean_ci_hi = _bootstrap_interval_validated(
+            scores, b, alpha, seed, bootstrap_cache
         )
         rows.append(
             LeaderboardRow(
                 model_id=model_id,
-                mean_score=mean_score,
+                mean_score=means[model_id],
                 mean_ci_lo=mean_ci_lo,
                 mean_ci_hi=mean_ci_hi,
-                win_rate=win_rate(model_id, by_task, all_models),
+                win_rate=win_rates[model_id],
                 tasks_completed=len(task_map),
                 categories=_category_means(task_map),
             )
@@ -348,8 +437,16 @@ def aggregate(
     if not checked:
         return []
     by_task, by_model = _group_runs(checked)
+    scores_by_model, means = _scores_and_means(by_model)
     return _aggregate_normalized(
-        by_task, by_model, b_value, alpha_value, seed_value
+        by_model,
+        scores_by_model,
+        means,
+        _win_rates(by_task, frozenset(by_model)),
+        b_value,
+        alpha_value,
+        seed_value,
+        _BootstrapIndexCache(b_value, seed_value),
     )
 
 
@@ -359,20 +456,23 @@ def _pairwise_normalized(
     b: int,
     alpha: float,
     seed: int | None,
+    bootstrap_cache: _BootstrapIndexCache,
 ) -> list[PairwiseDiff]:
     pairs: list[PairwiseDiff] = []
     for index, model_a in enumerate(order):
         tasks_a = by_model[model_a]
         for model_b in order[index + 1 :]:
             tasks_b = by_model[model_b]
-            shared = sorted(set(tasks_a) & set(tasks_b))
+            shared = sorted(tasks_a.keys() & tasks_b.keys())
             if len(shared) < 2:
                 continue
             differences = [
                 tasks_a[task_id].score - tasks_b[task_id].score
                 for task_id in shared
             ]
-            ci_lo, ci_hi = _bootstrap_interval(differences, b, alpha, seed)
+            ci_lo, ci_hi = _bootstrap_interval_validated(
+                differences, b, alpha, seed, bootstrap_cache
+            )
             pairs.append(
                 PairwiseDiff(
                     model_a=model_a,
@@ -401,13 +501,15 @@ def pairwise_diffs(
     if not checked:
         return []
     _, by_model = _group_runs(checked)
-    means = {
-        model_id: sum(_ordered_scores(task_map)) / len(task_map)
-        for model_id, task_map in by_model.items()
-    }
+    _, means = _scores_and_means(by_model)
     order = _ordered_model_ids(by_model, means)
     return _pairwise_normalized(
-        by_model, order, b_value, alpha_value, seed_value
+        by_model,
+        order,
+        b_value,
+        alpha_value,
+        seed_value,
+        _BootstrapIndexCache(b_value, seed_value),
     )
 
 
@@ -418,23 +520,32 @@ def build_report(
     seed: int | None = None,
 ) -> LeaderboardReport:
     """Build leaderboard rows, pairwise comparisons, and their settings."""
-    materialized = list(runs)
     b_value = _validate_bootstrap_samples(b)
     alpha_value = _validate_alpha(alpha)
     seed_value = _validate_seed(seed)
-    checked = _normalized_runs(materialized)
+    checked = _normalized_runs(runs)
     if checked:
         by_task, by_model = _group_runs(checked)
-        means = {
-            model_id: sum(_ordered_scores(task_map)) / len(task_map)
-            for model_id, task_map in by_model.items()
-        }
+        scores_by_model, means = _scores_and_means(by_model)
         order = _ordered_model_ids(by_model, means)
+        bootstrap_cache = _BootstrapIndexCache(b_value, seed_value)
         rows = _aggregate_normalized(
-            by_task, by_model, b_value, alpha_value, seed_value
+            by_model,
+            scores_by_model,
+            means,
+            _win_rates(by_task, frozenset(by_model)),
+            b_value,
+            alpha_value,
+            seed_value,
+            bootstrap_cache,
         )
         pairs = _pairwise_normalized(
-            by_model, order, b_value, alpha_value, seed_value
+            by_model,
+            order,
+            b_value,
+            alpha_value,
+            seed_value,
+            bootstrap_cache,
         )
     else:
         rows = []

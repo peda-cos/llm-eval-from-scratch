@@ -150,6 +150,14 @@ _emit("ok", assertions=outcomes)
 '''
 
 
+_CHILD_PREFIX, _, _CHILD_SUFFIX = (
+    CHILD_TEMPLATE.replace("__DENIED_IMPORTS__", repr(list(DENIED_IMPORTS)))
+    .replace("__RESULT_MARKER__", repr(RESULT_MARKER))
+    .replace("__DETAIL_LIMIT__", repr(DETAIL_LIMIT))
+    .partition("__TARGETS_JSON__")
+)
+
+
 def extract_code(text: str) -> str:
     """Return the first fenced block, matching the task post-process rule."""
     return extract_code_block(text)
@@ -167,10 +175,11 @@ def _validate_assertions(assertions: Sequence[str]) -> list[str]:
 
 
 def _render_child_source(assertions: Sequence[str]) -> str:
-    child = CHILD_TEMPLATE.replace("__DENIED_IMPORTS__", repr(list(DENIED_IMPORTS)))
-    child = child.replace("__RESULT_MARKER__", repr(RESULT_MARKER))
-    child = child.replace("__DETAIL_LIMIT__", repr(DETAIL_LIMIT))
-    return child.replace("__TARGETS_JSON__", repr(json.dumps(list(assertions))))
+    return (
+        _CHILD_PREFIX
+        + repr(json.dumps(list(assertions)))
+        + _CHILD_SUFFIX
+    )
 
 
 def _clamp_timeout(timeout_s: float) -> float:

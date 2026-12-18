@@ -14,6 +14,7 @@ import operator
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import cast
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
@@ -33,6 +34,8 @@ def _float_vector(
     allowed_kinds = "iufb" if allow_bool else "iuf"
     if raw.dtype.kind not in allowed_kinds:
         raise ValueError(f"{name} must contain numeric values")
+    if raw.dtype == np.float64:
+        return cast(FloatArray, raw)
     return raw.astype(np.float64)
 
 
@@ -58,7 +61,9 @@ def _validated_token_counts(token_counts: ArrayLike) -> IntArray:
         return np.zeros(0, dtype=np.int64)
     if raw.dtype == np.bool_ or not np.issubdtype(raw.dtype, np.integer):
         raise ValueError("token_counts must contain non-negative integers")
-    counts = raw.astype(np.int64)
+    counts = (
+        cast(IntArray, raw) if raw.dtype == np.int64 else raw.astype(np.int64)
+    )
     if bool(np.any(counts < 0)):
         raise ValueError("token_counts must be non-negative")
     return counts
@@ -130,10 +135,15 @@ def _calibration_vectors(
     correct_values = _float_vector(correct, "correct", allow_bool=True)
     if confidence_values.size != correct_values.size:
         raise ValueError("confidences and correct must have the same length")
-    if not bool(np.all(np.isfinite(confidence_values))):
-        raise ValueError("confidences must be finite")
-    if bool(np.any((confidence_values < 0.0) | (confidence_values > 1.0))):
-        raise ValueError("confidences must lie in [0, 1]")
+    if confidence_values.size:
+        confidence_min = float(confidence_values.min())
+        confidence_max = float(confidence_values.max())
+        if not (
+            math.isfinite(confidence_min) and math.isfinite(confidence_max)
+        ):
+            raise ValueError("confidences must be finite")
+        if confidence_min < 0.0 or confidence_max > 1.0:
+            raise ValueError("confidences must lie in [0, 1]")
     if not bool(np.all((correct_values == 0.0) | (correct_values == 1.0))):
         raise ValueError("correct entries must be 0 or 1")
     return confidence_values, correct_values
@@ -156,7 +166,8 @@ def _reliability_from_arrays(
     confidences: FloatArray, correct: FloatArray, bins: int
 ) -> ReliabilityData:
     """Compute per-bin confidence, accuracy, and count without empty-bin warnings."""
-    indices = np.minimum((confidences * bins).astype(np.int64), bins - 1)
+    indices = (confidences * bins).astype(np.int64)
+    np.minimum(indices, bins - 1, out=indices)
     counts = np.bincount(indices, minlength=bins)
     confidence_sums = np.bincount(indices, weights=confidences, minlength=bins)
     correct_sums = np.bincount(indices, weights=correct, minlength=bins)
@@ -165,7 +176,7 @@ def _reliability_from_arrays(
     populated = counts > 0
     np.divide(confidence_sums, counts, out=mean_confidence, where=populated)
     np.divide(correct_sums, counts, out=mean_accuracy, where=populated)
-    return mean_confidence, mean_accuracy, counts.astype(np.int64)
+    return mean_confidence, mean_accuracy, np.asarray(counts, dtype=np.int64)
 
 
 def _ece_from_stats(
@@ -219,7 +230,9 @@ def _brier_from_arrays(
 ) -> float:
     if confidences.size == 0:
         return 0.0
-    return float(np.mean(np.square(confidences - correct)))
+    difference = confidences - correct
+    np.square(difference, out=difference)
+    return float(np.mean(difference))
 
 
 def reliability_diagram(

@@ -15,16 +15,19 @@ import operator
 import sys
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
+from typing import cast
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
 FloatArray = NDArray[np.float64]
+IntArray = NDArray[np.int64]
 
 SCHEMA_VERSION = 1
 PUBLIC_BOOTSTRAP_SAMPLES = 500
 HELPER_BOOTSTRAP_SAMPLES = 1000
 MODEL_COLUMN_WIDTH = 20
+BOOTSTRAP_CACHE_BYTES = 32 * 1024 * 1024
 
 
 @dataclass(frozen=True, slots=True)
@@ -163,36 +166,92 @@ def _normalized_score_vector(values: ArrayLike, name: str) -> FloatArray:
         raise ValueError(f"{name} must contain at least one value")
     if raw.dtype.kind not in "iuf":
         raise ValueError(f"{name} must contain numeric values")
-    array = raw.astype(np.float64)
-    if not bool(np.all(np.isfinite(array))):
+    array = (
+        cast(FloatArray, raw)
+        if raw.dtype == np.float64
+        else raw.astype(np.float64)
+    )
+    lo = float(array.min())
+    hi = float(array.max())
+    if not (math.isfinite(lo) and math.isfinite(hi)):
         raise ValueError(f"{name} must be finite")
-    if bool(np.any((array < 0.0) | (array > 1.0))):
+    if lo < 0.0 or hi > 1.0:
         raise ValueError(f"{name} must be in [0, 1]")
     return array
 
 
+class _BootstrapPlan:
+    """Reuse seeded bootstrap indices and one scratch buffer per vector length."""
+
+    def __init__(self, b: int, seed: int | None) -> None:
+        self._b = b
+        self._seed = seed
+        self._entries: dict[int, tuple[IntArray, FloatArray]] = {}
+        self._bytes = 0
+
+    def means(self, values: FloatArray) -> FloatArray:
+        n = int(values.size)
+        cached = self._entries.get(n)
+        if cached is not None:
+            indices, scratch = cached
+            np.take(values, indices, out=scratch)
+            return scratch.mean(axis=1)
+        rng = np.random.default_rng(self._seed)
+        indices = rng.integers(0, n, size=(self._b, n))
+        entry_bytes = self._b * n * 16
+        if (
+            self._seed is not None
+            and self._bytes + entry_bytes <= BOOTSTRAP_CACHE_BYTES
+        ):
+            scratch = np.empty((self._b, n), dtype=np.float64)
+            self._entries[n] = (indices, scratch)
+            self._bytes += entry_bytes
+            np.take(values, indices, out=scratch)
+            return scratch.mean(axis=1)
+        return values[indices].mean(axis=1)
+
+
 def _bootstrap_means(values: FloatArray, b: int, seed: int | None) -> FloatArray:
     """Draw b bootstrap means by resampling values with replacement."""
-    rng = np.random.default_rng(seed)
-    n = int(values.size)
-    indices = rng.integers(0, n, size=(b, n))
-    return values[indices].mean(axis=1)
+    return _BootstrapPlan(b, seed).means(values)
+
+
+def _percentile_interval_validated(
+    values: FloatArray,
+    b: int,
+    alpha: float,
+    seed: int | None,
+    plan: _BootstrapPlan,
+) -> tuple[float, float]:
+    if values.size == 1 or float(values.min()) == float(values.max()):
+        mean = float(values.mean())
+        return mean, mean
+    bootstrap_means = plan.means(values)
+    lo, hi = np.quantile(
+        bootstrap_means,
+        [alpha / 2.0, 1.0 - alpha / 2.0],
+        method="linear",
+    )
+    return float(lo), float(hi)
 
 
 def _percentile_interval(
-    values: FloatArray, b: int, alpha: float, seed: int | None
+    values: FloatArray,
+    b: int,
+    alpha: float,
+    seed: int | None,
+    plan: _BootstrapPlan | None = None,
 ) -> tuple[float, float]:
     """Return the alpha percentile bootstrap interval for the mean."""
     b_value = _validate_bootstrap_samples(b)
     alpha_value = _validate_alpha(alpha)
     seed_value = _validate_seed(seed)
-    bootstrap_means = _bootstrap_means(values, b_value, seed_value)
-    lo, hi = np.quantile(
-        bootstrap_means,
-        [alpha_value / 2.0, 1.0 - alpha_value / 2.0],
-        method="linear",
+    bootstrap_plan = (
+        plan if plan is not None else _BootstrapPlan(b_value, seed_value)
     )
-    return float(lo), float(hi)
+    return _percentile_interval_validated(
+        values, b_value, alpha_value, seed_value, bootstrap_plan
+    )
 
 
 def bootstrap_mean_ci(
@@ -255,10 +314,9 @@ def _validated_weight(value: object) -> float:
 
 def _normalized_runs(runs: Sequence[EvalRun]) -> list[EvalRun]:
     """Validate every run and return normalized copies."""
-    materialized = list(runs)
     normalized: list[EvalRun] = []
     seen: set[tuple[str, str]] = set()
-    for run in materialized:
+    for run in runs:
         if not isinstance(run, EvalRun):
             raise ValueError("runs must contain EvalRun objects")
         for label, value in (
@@ -351,6 +409,43 @@ def _category_means(task_map: Mapping[str, EvalRun]) -> dict[str, float]:
     }
 
 
+def _win_rates(
+    runs_by_task: Mapping[str, Sequence[EvalRun]],
+    all_models: Collection[str],
+) -> dict[str, float]:
+    wins = {model_id: 0 for model_id in all_models}
+    total = {model_id: 0 for model_id in all_models}
+    for runs in runs_by_task.values():
+        scores = {
+            run.model_id: run.score
+            for run in runs
+            if run.model_id in all_models
+        }
+        if not scores:
+            continue
+        best = max(scores.values())
+        for model_id, score in scores.items():
+            total[model_id] += 1
+            if score >= best:
+                wins[model_id] += 1
+    return {
+        model_id: wins[model_id] / total[model_id] if total[model_id] else 0.0
+        for model_id in all_models
+    }
+
+
+def _scores_and_means(
+    by_model: Mapping[str, Mapping[str, EvalRun]],
+) -> tuple[dict[str, FloatArray], dict[str, float]]:
+    scores_by_model: dict[str, FloatArray] = {}
+    means: dict[str, float] = {}
+    for model_id, task_map in by_model.items():
+        scores = _ordered_scores(task_map)
+        scores_by_model[model_id] = scores
+        means[model_id] = float(scores.mean())
+    return scores_by_model, means
+
+
 def _ordered_model_ids(
     by_model: Mapping[str, Mapping[str, EvalRun]],
     means: Mapping[str, float],
@@ -359,28 +454,29 @@ def _ordered_model_ids(
 
 
 def _aggregate_normalized(
-    by_task: Mapping[str, Sequence[EvalRun]],
     by_model: Mapping[str, Mapping[str, EvalRun]],
+    scores_by_model: Mapping[str, FloatArray],
+    means: Mapping[str, float],
+    win_rates: Mapping[str, float],
     b: int,
     alpha: float,
     seed: int | None,
+    plan: _BootstrapPlan,
 ) -> list[LeaderboardRow]:
-    all_models = frozenset(by_model)
     rows: list[LeaderboardRow] = []
     for model_id in sorted(by_model):
         task_map = by_model[model_id]
-        scores = _ordered_scores(task_map)
-        mean_score = float(scores.mean())
-        mean_ci_lo, mean_ci_hi = bootstrap_mean_ci(
-            scores, b=b, alpha=alpha, seed=seed
+        scores = scores_by_model[model_id]
+        mean_ci_lo, mean_ci_hi = _percentile_interval_validated(
+            scores, b, alpha, seed, plan
         )
         rows.append(
             LeaderboardRow(
                 model_id=model_id,
-                mean_score=mean_score,
+                mean_score=means[model_id],
                 mean_ci_lo=mean_ci_lo,
                 mean_ci_hi=mean_ci_hi,
-                win_rate=win_rate(model_id, by_task, all_models),
+                win_rate=win_rates[model_id],
                 tasks_completed=len(task_map),
                 categories=_category_means(task_map),
             )
@@ -395,13 +491,14 @@ def _pairwise_normalized(
     b: int,
     alpha: float,
     seed: int | None,
+    plan: _BootstrapPlan,
 ) -> list[PairwiseDiff]:
     pairs: list[PairwiseDiff] = []
     for index, model_a in enumerate(order):
         tasks_a = by_model[model_a]
         for model_b in order[index + 1 :]:
             tasks_b = by_model[model_b]
-            shared = sorted(set(tasks_a) & set(tasks_b))
+            shared = sorted(tasks_a.keys() & tasks_b.keys())
             if len(shared) < 2:
                 continue
             differences = np.asarray(
@@ -411,8 +508,8 @@ def _pairwise_normalized(
                 ],
                 dtype=np.float64,
             )
-            ci_lo, ci_hi = _percentile_interval(
-                differences, b, alpha, seed
+            ci_lo, ci_hi = _percentile_interval_validated(
+                differences, b, alpha, seed, plan
             )
             pairs.append(
                 PairwiseDiff(
@@ -446,8 +543,16 @@ def aggregate(
     if not checked:
         return []
     by_task, by_model = _group_runs(checked)
+    scores_by_model, means = _scores_and_means(by_model)
     return _aggregate_normalized(
-        by_task, by_model, b_value, alpha_value, seed_value
+        by_model,
+        scores_by_model,
+        means,
+        _win_rates(by_task, frozenset(by_model)),
+        b_value,
+        alpha_value,
+        seed_value,
+        _BootstrapPlan(b_value, seed_value),
     )
 
 
@@ -470,13 +575,15 @@ def pairwise_diffs(
     if not checked:
         return []
     _, by_model = _group_runs(checked)
-    means = {
-        model_id: float(_ordered_scores(task_map).mean())
-        for model_id, task_map in by_model.items()
-    }
+    _, means = _scores_and_means(by_model)
     order = _ordered_model_ids(by_model, means)
     return _pairwise_normalized(
-        by_model, order, b_value, alpha_value, seed_value
+        by_model,
+        order,
+        b_value,
+        alpha_value,
+        seed_value,
+        _BootstrapPlan(b_value, seed_value),
     )
 
 
@@ -487,23 +594,32 @@ def build_report(
     seed: int | None = None,
 ) -> LeaderboardReport:
     """Build the rows, pairwise comparisons, and settings for one report."""
-    materialized = list(runs)
     b_value = _validate_bootstrap_samples(b)
     alpha_value = _validate_alpha(alpha)
     seed_value = _validate_seed(seed)
-    checked = _normalized_runs(materialized)
+    checked = _normalized_runs(runs)
     if checked:
         by_task, by_model = _group_runs(checked)
-        means = {
-            model_id: float(_ordered_scores(task_map).mean())
-            for model_id, task_map in by_model.items()
-        }
+        scores_by_model, means = _scores_and_means(by_model)
         order = _ordered_model_ids(by_model, means)
+        plan = _BootstrapPlan(b_value, seed_value)
         rows = _aggregate_normalized(
-            by_task, by_model, b_value, alpha_value, seed_value
+            by_model,
+            scores_by_model,
+            means,
+            _win_rates(by_task, frozenset(by_model)),
+            b_value,
+            alpha_value,
+            seed_value,
+            plan,
         )
         pairs = _pairwise_normalized(
-            by_model, order, b_value, alpha_value, seed_value
+            by_model,
+            order,
+            b_value,
+            alpha_value,
+            seed_value,
+            plan,
         )
     else:
         rows = []

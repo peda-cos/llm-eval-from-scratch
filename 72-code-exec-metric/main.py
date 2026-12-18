@@ -208,6 +208,14 @@ _emit_envelope_and_exit("ok", assertions=outcomes)
 '''
 
 
+_RUNNER_PREFIX, _, _RUNNER_SUFFIX = (
+    RUNNER_TEMPLATE.replace("__DENIED_IMPORTS__", repr(list(DENIED_IMPORTS)))
+    .replace("__RESULT_MARKER__", repr(RESULT_MARKER))
+    .replace("__DETAIL_LIMIT__", repr(DETAIL_LIMIT))
+    .partition("__TARGETS_JSON__")
+)
+
+
 def _validate_targets(targets: Sequence[str]) -> list[str]:
     if isinstance(targets, str):
         raise ValueError("targets must be a non-empty sequence of non-empty strings")
@@ -220,13 +228,10 @@ def _validate_targets(targets: Sequence[str]) -> list[str]:
 
 
 def _render_child_source(targets: Sequence[str]) -> str:
-    runner = RUNNER_TEMPLATE.replace(
-        "__DENIED_IMPORTS__", repr(list(DENIED_IMPORTS))
-    )
-    runner = runner.replace("__RESULT_MARKER__", repr(RESULT_MARKER))
-    runner = runner.replace("__DETAIL_LIMIT__", repr(DETAIL_LIMIT))
-    return runner.replace(
-        "__TARGETS_JSON__", repr(json.dumps(list(targets)))
+    return (
+        _RUNNER_PREFIX
+        + repr(json.dumps(list(targets)))
+        + _RUNNER_SUFFIX
     )
 
 
@@ -626,31 +631,33 @@ def _parse_demo_case(
 
 def load_demo_cases(path: Path) -> tuple[DemoCase, ...]:
     """Load and strictly validate the handcrafted demo JSONL fixture."""
-    raw_lines = path.read_bytes().splitlines()
     cases: list[DemoCase] = []
     seen_task_ids: set[str] = set()
-    for line_number, raw_line in enumerate(raw_lines, start=1):
-        try:
-            line = raw_line.decode("utf-8")
-        except UnicodeDecodeError as exc:
-            raise _fixture_error(path, line_number, f"invalid UTF-8: {exc}") from None
-        if not line.strip():
-            continue
-        try:
-            record = json.loads(line, parse_constant=_reject_json_constant)
-        except json.JSONDecodeError as exc:
-            raise _fixture_error(
-                path, line_number, f"invalid JSON: {exc.msg}"
-            ) from None
-        except (ValueError, RecursionError) as exc:
-            raise _fixture_error(
-                path, line_number, f"invalid JSON: {exc}"
-            ) from None
-        if not isinstance(record, dict):
-            raise _fixture_error(path, line_number, "record must be an object")
-        cases.append(
-            _parse_demo_case(record, path, line_number, seen_task_ids)
-        )
+    with path.open("rb") as handle:
+        for line_number, raw_line in enumerate(handle, start=1):
+            try:
+                line = raw_line.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise _fixture_error(
+                    path, line_number, f"invalid UTF-8: {exc}"
+                ) from None
+            if not line.strip():
+                continue
+            try:
+                record = json.loads(line, parse_constant=_reject_json_constant)
+            except json.JSONDecodeError as exc:
+                raise _fixture_error(
+                    path, line_number, f"invalid JSON: {exc.msg}"
+                ) from None
+            except (ValueError, RecursionError) as exc:
+                raise _fixture_error(
+                    path, line_number, f"invalid JSON: {exc}"
+                ) from None
+            if not isinstance(record, dict):
+                raise _fixture_error(path, line_number, "record must be an object")
+            cases.append(
+                _parse_demo_case(record, path, line_number, seen_task_ids)
+            )
     if not cases:
         raise DemoFixtureError(f"{path}: no demo cases")
     return tuple(cases)

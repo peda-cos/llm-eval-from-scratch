@@ -142,8 +142,9 @@ def _validate_prompt(prompt: object, *, line: int) -> list[TaskError]:
         return [_task_error(line, "invalid_prompt", "prompt", "prompt must be a string")]
     if not prompt.strip():
         return [_task_error(line, "invalid_prompt", "prompt", "prompt must not be empty")]
+    lines = prompt.splitlines()
     if prompt != prompt.rstrip() or any(
-        part != part.rstrip() for part in prompt.splitlines()
+        part != part.rstrip() for part in lines
     ):
         return [
             _task_error(
@@ -153,7 +154,7 @@ def _validate_prompt(prompt: object, *, line: int) -> list[TaskError]:
                 "prompt must not contain trailing whitespace",
             )
         ]
-    if any(not part.strip() for part in prompt.splitlines()):
+    if any(not part.strip() for part in lines):
         return [
             _task_error(
                 line,

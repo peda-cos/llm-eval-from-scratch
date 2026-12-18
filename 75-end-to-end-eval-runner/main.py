@@ -238,7 +238,6 @@ def _error_payload(exc: BaseException) -> dict[str, object]:
 
 
 def _write_json_atomic(path: Path, payload: dict[str, object]) -> None:
-    text = json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n"
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(
         dir=path.parent, prefix=f".{path.name}.", suffix=".tmp"
@@ -254,7 +253,8 @@ def _write_json_atomic(path: Path, payload: dict[str, object]) -> None:
                 pass
             raise
         with handle:
-            handle.write(text)
+            json.dump(payload, handle, indent=2, sort_keys=True, allow_nan=False)
+            handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(tmp_path, path)

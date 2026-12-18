@@ -144,6 +144,32 @@ def test_build_report_materializes_generator_and_normalizes_settings() -> None:
         build_report(runs, b=20, alpha=None)  # type: ignore[arg-type]
 
 
+def test_report_intervals_match_public_bootstrap_helpers() -> None:
+    runs = _runs()
+    b, alpha, seed = 50, 0.05, 7
+    report = build_report(runs, b=b, alpha=alpha, seed=seed)
+    by_model: dict[str, dict[str, float]] = {}
+    for run in runs:
+        by_model.setdefault(run.model_id, {})[run.task_id] = run.score
+
+    rows = {row.model_id: row for row in report.rows}
+    for model_id, tasks in by_model.items():
+        scores = [tasks[task_id] for task_id in sorted(tasks)]
+        expected = bootstrap_mean_ci(scores, b=b, alpha=alpha, seed=seed)
+        assert (rows[model_id].mean_ci_lo, rows[model_id].mean_ci_hi) == expected
+
+    for pair in report.pairwise:
+        shared = sorted(
+            set(by_model[pair.model_a]) & set(by_model[pair.model_b])
+        )
+        a_scores = [by_model[pair.model_a][task_id] for task_id in shared]
+        b_scores = [by_model[pair.model_b][task_id] for task_id in shared]
+        expected_pair = bootstrap_pairwise_diff(
+            a_scores, b_scores, b=b, alpha=alpha, seed=seed
+        )
+        assert (pair.ci_lo, pair.ci_hi) == expected_pair
+
+
 def test_markdown_tables_include_rank_truncation_and_escaping() -> None:
     rows = aggregate(_runs(), b=20, seed=7)
     table = render_markdown(rows, alpha=0.05)

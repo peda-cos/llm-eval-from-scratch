@@ -64,6 +64,54 @@ def _validated_predictions(
     return p_values, y_values
 
 
+def _bin_predictions(
+    p_values: Sequence[float],
+    y_values: Sequence[float],
+    bins: int,
+    *,
+    with_brier: bool,
+) -> tuple[list[int], list[float], list[float], float]:
+    counts = [0] * bins
+    confidence_sums = [0.0] * bins
+    correct_sums = [0.0] * bins
+    brier_total = 0.0
+    for confidence, outcome in zip(p_values, y_values, strict=True):
+        index = min(int(confidence * bins), bins - 1)
+        counts[index] += 1
+        confidence_sums[index] += confidence
+        correct_sums[index] += outcome
+        if with_brier:
+            brier_total += (confidence - outcome) ** 2
+    return counts, confidence_sums, correct_sums, brier_total
+
+
+def _means_from_sums(
+    counts: Sequence[int],
+    confidence_sums: Sequence[float],
+    correct_sums: Sequence[float],
+) -> tuple[list[float], list[float]]:
+    mean_confidence = [0.0] * len(counts)
+    mean_accuracy = [0.0] * len(counts)
+    for index, count in enumerate(counts):
+        if count:
+            mean_confidence[index] = confidence_sums[index] / count
+            mean_accuracy[index] = correct_sums[index] / count
+    return mean_confidence, mean_accuracy
+
+
+def _ece_from_sums(
+    counts: Sequence[int],
+    mean_confidence: Sequence[float],
+    mean_accuracy: Sequence[float],
+) -> float:
+    n = sum(counts)
+    return sum(
+        (count / n) * abs(mean_accuracy[index] - mean_confidence[index])
+        for index, count in enumerate(counts)
+        if count
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class CalibrationReport:
     """One model's pooled calibration numbers and reliability bins."""
@@ -88,32 +136,15 @@ class CalibrationReport:
         p_values, y_values = _validated_predictions(confidences, correct)
         validated_bins = _validate_bins(bins)
         n = len(p_values)
-        counts = [0] * validated_bins
-        confidence_sums = [0.0] * validated_bins
-        correct_sums = [0.0] * validated_bins
-
-        for confidence, outcome in zip(p_values, y_values, strict=True):
-            index = min(int(confidence * validated_bins), validated_bins - 1)
-            counts[index] += 1
-            confidence_sums[index] += confidence
-            correct_sums[index] += outcome
-
-        mean_confidence = [0.0] * validated_bins
-        mean_accuracy = [0.0] * validated_bins
-        for index, count in enumerate(counts):
-            if count:
-                mean_confidence[index] = confidence_sums[index] / count
-                mean_accuracy[index] = correct_sums[index] / count
-
-        ece = sum(
-            (count / n) * abs(mean_accuracy[index] - mean_confidence[index])
-            for index, count in enumerate(counts)
-            if count
+        counts, confidence_sums, correct_sums, brier_total = _bin_predictions(
+            p_values, y_values, validated_bins, with_brier=True
         )
-        brier = sum((confidence - outcome) ** 2 for confidence, outcome in zip(p_values, y_values, strict=True)) / n
+        mean_confidence, mean_accuracy = _means_from_sums(
+            counts, confidence_sums, correct_sums
+        )
         return cls(
-            ece=float(ece),
-            brier=float(brier),
+            ece=float(_ece_from_sums(counts, mean_confidence, mean_accuracy)),
+            brier=float(brier_total / n),
             populated_bins=sum(1 for count in counts if count),
             bins=validated_bins,
             n_samples=n,
@@ -143,11 +174,27 @@ def expected_calibration_error(
     bins: int = DEFAULT_BINS,
 ) -> float:
     """Return the count-weighted mean confidence/accuracy gap."""
-    return CalibrationReport.from_predictions(confidences, correct, bins=bins).ece
+    p_values, y_values = _validated_predictions(confidences, correct)
+    validated_bins = _validate_bins(bins)
+    counts, confidence_sums, correct_sums, _ = _bin_predictions(
+        p_values, y_values, validated_bins, with_brier=False
+    )
+    mean_confidence, mean_accuracy = _means_from_sums(
+        counts, confidence_sums, correct_sums
+    )
+    return float(_ece_from_sums(counts, mean_confidence, mean_accuracy))
 
 
 def brier_score(
     confidences: Sequence[float], correct: Sequence[bool | int | float]
 ) -> float:
     """Return the mean squared error between confidence and binary outcome."""
-    return CalibrationReport.from_predictions(confidences, correct).brier
+    p_values, y_values = _validated_predictions(confidences, correct)
+    n = len(p_values)
+    return float(
+        sum(
+            (confidence - outcome) ** 2
+            for confidence, outcome in zip(p_values, y_values, strict=True)
+        )
+        / n
+    )

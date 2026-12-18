@@ -3,7 +3,14 @@ import random
 
 import pytest
 
-from main import EvalRun, aggregate, build_report, win_rate
+from main import (
+    EvalRun,
+    aggregate,
+    bootstrap_mean_ci,
+    bootstrap_pairwise_diff,
+    build_report,
+    win_rate,
+)
 
 
 def make_run(
@@ -178,6 +185,38 @@ def test_win_rate_helper_accepts_the_spec_shape() -> None:
     assert win_rate("a", by_task, {"a", "b"}) == 0.5
     assert win_rate("b", by_task, {"a", "b"}) == 0.5
     assert win_rate("missing", by_task, {"a", "b"}) == 0.0
+
+
+def test_report_intervals_match_public_bootstrap_helpers() -> None:
+    runs = [
+        make_run("alpha", "t1", 0.9, "math"),
+        make_run("alpha", "t2", 0.6, "code"),
+        make_run("beta", "t1", 0.8, "math"),
+        make_run("beta", "t2", 0.7, "code"),
+        make_run("gamma", "t1", 0.9, "math"),
+    ]
+    b, alpha, seed = 50, 0.05, 7
+    report = build_report(runs, b=b, alpha=alpha, seed=seed)
+    by_model: dict[str, dict[str, float]] = {}
+    for run in runs:
+        by_model.setdefault(run.model_id, {})[run.task_id] = run.score
+
+    rows = {row.model_id: row for row in report.rows}
+    for model_id, tasks in by_model.items():
+        scores = [tasks[task_id] for task_id in sorted(tasks)]
+        expected = bootstrap_mean_ci(scores, b=b, alpha=alpha, seed=seed)
+        assert (rows[model_id].mean_ci_lo, rows[model_id].mean_ci_hi) == expected
+
+    for pair in report.pairwise:
+        shared = sorted(
+            set(by_model[pair.model_a]) & set(by_model[pair.model_b])
+        )
+        a_scores = [by_model[pair.model_a][task_id] for task_id in shared]
+        b_scores = [by_model[pair.model_b][task_id] for task_id in shared]
+        expected_pair = bootstrap_pairwise_diff(
+            a_scores, b_scores, b=b, alpha=alpha, seed=seed
+        )
+        assert (pair.ci_lo, pair.ci_hi) == expected_pair
 
 
 def test_validation_rejects_coerced_scores_categories_and_non_runs() -> None:

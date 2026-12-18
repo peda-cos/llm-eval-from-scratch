@@ -9,6 +9,7 @@ from eval_runner.metrics import (
     bleu4,
     exact_match,
     f1_score,
+    lcs_length,
     rouge_l,
     score,
     tokenize,
@@ -43,6 +44,29 @@ def test_bleu4_reference_values() -> None:
     assert bleu4("", "reference") == 0.0
     assert bleu4("candidate", "") == 0.0
     assert math.isfinite(bleu4("one", "one two three four"))
+
+
+def test_lcs_length_matches_reference_dp_on_edge_cases() -> None:
+    def reference_dp(a: list[str], b: list[str]) -> int:
+        dp = [[0] * (len(b) + 1) for _ in range(len(a) + 1)]
+        for i in range(1, len(a) + 1):
+            for j in range(1, len(b) + 1):
+                if a[i - 1] == b[j - 1]:
+                    dp[i][j] = dp[i - 1][j - 1] + 1
+                else:
+                    dp[i][j] = max(dp[i - 1][j], dp[i][j - 1])
+        return dp[-1][-1]
+
+    pairs = [
+        ([], []),
+        ([], ["a"]),
+        (["a"], []),
+        (list("ABCBDAB"), list("BDCABA")),
+        (["a", "a", "b", "a"], ["a", "b", "a", "a"]),
+        (["x", "y", "z"], ["z", "y", "x"]),
+    ]
+    for a, b in pairs:
+        assert lcs_length(a, b) == reference_dp(a, b)
 
 
 def test_rouge_l_reference_and_empty_cases() -> None:

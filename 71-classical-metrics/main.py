@@ -35,7 +35,8 @@ def _f1_from_overlap(
 
 def exact_match(prediction: str, targets: Sequence[str]) -> float:
     """Return 1.0 when the stripped prediction equals any stripped target."""
-    return float(any(prediction.strip() == target.strip() for target in targets))
+    stripped = prediction.strip()
+    return float(any(stripped == target.strip() for target in targets))
 
 
 def accuracy(prediction: str, targets: Sequence[str]) -> float:
@@ -43,13 +44,31 @@ def accuracy(prediction: str, targets: Sequence[str]) -> float:
     return exact_match(prediction, targets)
 
 
+def _f1_from_tokens(
+    prediction_tokens: Sequence[str],
+    prediction_counts: Counter[str],
+    target_tokens: Sequence[str],
+) -> float:
+    if not prediction_tokens or not target_tokens:
+        return _f1_from_overlap(
+            0, len(prediction_tokens), len(target_tokens)
+        )
+    target_counts = Counter(target_tokens)
+    overlap = sum(
+        min(count, target_counts[token])
+        for token, count in prediction_counts.items()
+    )
+    return _f1_from_overlap(
+        overlap, len(prediction_tokens), len(target_tokens)
+    )
+
+
 def f1_score(prediction: str, target: str) -> float:
     """Token-level F1 using the multiset intersection of both token lists."""
     prediction_tokens = tokenize(prediction)
     target_tokens = tokenize(target)
-    overlap = sum((Counter(prediction_tokens) & Counter(target_tokens)).values())
-    return _f1_from_overlap(
-        overlap, len(prediction_tokens), len(target_tokens)
+    return _f1_from_tokens(
+        prediction_tokens, Counter(prediction_tokens), target_tokens
     )
 
 
@@ -63,54 +82,81 @@ def _ngram_counts(
     )
 
 
+def _ngram_counts_for_orders(
+    tokens: Sequence[str],
+) -> tuple[Counter[tuple[str, ...]], ...]:
+    return tuple(_ngram_counts(tokens, n) for n in (1, 2, 3, 4))
+
+
+def _bleu4_from_counts(
+    candidate_len: int,
+    candidate_counts: Sequence[Counter[tuple[str, ...]]],
+    reference_len: int,
+    reference_counts: Sequence[Counter[tuple[str, ...]]],
+) -> float:
+    log_precisions: list[float] = []
+    for n, (candidate_n, reference_n) in enumerate(
+        zip(candidate_counts, reference_counts, strict=True), start=1
+    ):
+        clipped = sum(
+            min(count, reference_n[gram])
+            for gram, count in candidate_n.items()
+        )
+        total = max(candidate_len - n + 1, 0)
+        # The capstone's Lin-Och rule adds one to every order, including n=1.
+        log_precisions.append(math.log((clipped + 1) / (total + 1)))
+
+    if candidate_len >= reference_len:
+        brevity_penalty = 1.0
+    else:
+        brevity_penalty = math.exp(1 - reference_len / candidate_len)
+    return brevity_penalty * math.exp(
+        sum(log_precisions) / len(log_precisions)
+    )
+
+
 def bleu4(prediction: str, reference: str) -> float:
     """Sentence-level BLEU-4 with add-one smoothing and a brevity penalty."""
     candidate_tokens = tokenize(prediction)
     reference_tokens = tokenize(reference)
     if not candidate_tokens or not reference_tokens:
         return 0.0
-
-    log_precisions: list[float] = []
-    for n in (1, 2, 3, 4):
-        candidate_counts = _ngram_counts(candidate_tokens, n)
-        reference_counts = _ngram_counts(reference_tokens, n)
-        clipped = sum(
-            min(count, reference_counts[gram])
-            for gram, count in candidate_counts.items()
-        )
-        total = max(len(candidate_tokens) - n + 1, 0)
-        # The capstone's Lin-Och rule adds one to every order, including n=1.
-        log_precisions.append(math.log((clipped + 1) / (total + 1)))
-
-    if len(candidate_tokens) >= len(reference_tokens):
-        brevity_penalty = 1.0
-    else:
-        brevity_penalty = math.exp(
-            1 - len(reference_tokens) / len(candidate_tokens)
-        )
-    return brevity_penalty * math.exp(
-        sum(log_precisions) / len(log_precisions)
+    return _bleu4_from_counts(
+        len(candidate_tokens),
+        _ngram_counts_for_orders(candidate_tokens),
+        len(reference_tokens),
+        _ngram_counts_for_orders(reference_tokens),
     )
 
 
 def lcs_length(a: Sequence[str], b: Sequence[str]) -> int:
-    """Return the longest common subsequence length via dynamic programming."""
-    dp = [[0] * (len(b) + 1) for _ in range(len(a) + 1)]
-    for i in range(1, len(a) + 1):
-        for j in range(1, len(b) + 1):
-            if a[i - 1] == b[j - 1]:
-                dp[i][j] = dp[i - 1][j - 1] + 1
-            else:
-                dp[i][j] = max(dp[i - 1][j], dp[i][j - 1])
-    return dp[-1][-1]
+    """Return the longest common subsequence length using bit-parallel masks."""
+    if not a or not b:
+        return 0
+    if len(b) > len(a):
+        a, b = b, a
+    masks: dict[str, int] = {}
+    for index, token in enumerate(b):
+        masks[token] = masks.get(token, 0) | (1 << index)
+    state = 0
+    for token in a:
+        x = state | masks.get(token, 0)
+        state = x & ~(x - ((state << 1) | 1))
+    return state.bit_count()
+
+
+def _rouge_l_from_tokens(
+    prediction_tokens: Sequence[str], reference_tokens: Sequence[str]
+) -> float:
+    lcs = lcs_length(prediction_tokens, reference_tokens)
+    return _f1_from_overlap(
+        lcs, len(prediction_tokens), len(reference_tokens)
+    )
 
 
 def rouge_l(prediction: str, reference: str) -> float:
     """Token-level ROUGE-L using the symmetric LCS F1 (beta = 1)."""
-    prediction_tokens = tokenize(prediction)
-    reference_tokens = tokenize(reference)
-    lcs = lcs_length(prediction_tokens, reference_tokens)
-    return _f1_from_overlap(lcs, len(prediction_tokens), len(reference_tokens))
+    return _rouge_l_from_tokens(tokenize(prediction), tokenize(reference))
 
 
 def score(metric_name: str, prediction: str, targets: Sequence[str]) -> float:
@@ -121,13 +167,40 @@ def score(metric_name: str, prediction: str, targets: Sequence[str]) -> float:
         return exact_match(prediction, targets)
     if metric_name == "accuracy":
         return accuracy(prediction, targets)
+    if metric_name not in ("f1", "bleu_4", "rouge_l"):
+        raise ValueError(f"unknown metric_name: {metric_name}")
+    prediction_tokens = tokenize(prediction)
     if metric_name == "f1":
-        return max(f1_score(prediction, target) for target in targets)
+        prediction_counts = Counter(prediction_tokens)
+        return max(
+            _f1_from_tokens(
+                prediction_tokens, prediction_counts, tokenize(target)
+            )
+            for target in targets
+        )
     if metric_name == "bleu_4":
-        return max(bleu4(prediction, target) for target in targets)
-    if metric_name == "rouge_l":
-        return max(rouge_l(prediction, target) for target in targets)
-    raise ValueError(f"unknown metric_name: {metric_name}")
+        if not prediction_tokens:
+            return 0.0
+        candidate_counts = _ngram_counts_for_orders(prediction_tokens)
+        scores: list[float] = []
+        for target in targets:
+            reference_tokens = tokenize(target)
+            if not reference_tokens:
+                scores.append(0.0)
+            else:
+                scores.append(
+                    _bleu4_from_counts(
+                        len(prediction_tokens),
+                        candidate_counts,
+                        len(reference_tokens),
+                        _ngram_counts_for_orders(reference_tokens),
+                    )
+                )
+        return max(scores)
+    return max(
+        _rouge_l_from_tokens(prediction_tokens, tokenize(target))
+        for target in targets
+    )
 
 
 class ReferenceExample(TypedDict):

@@ -190,26 +190,28 @@ def validate_task(record: object, *, line: int = 1) -> list[TaskError]:
             errors.append(_error(line, "invalid_prompt", "prompt", "prompt must be a string"))
         elif not prompt.strip():
             errors.append(_error(line, "invalid_prompt", "prompt", "prompt must not be empty"))
-        elif prompt != prompt.rstrip() or any(
-            part != part.rstrip() for part in prompt.splitlines()
-        ):
-            errors.append(
-                _error(
-                    line,
-                    "invalid_prompt",
-                    "prompt",
-                    "prompt must not contain trailing whitespace",
+        else:
+            lines = prompt.splitlines()
+            if prompt != prompt.rstrip() or any(
+                part != part.rstrip() for part in lines
+            ):
+                errors.append(
+                    _error(
+                        line,
+                        "invalid_prompt",
+                        "prompt",
+                        "prompt must not contain trailing whitespace",
+                    )
                 )
-            )
-        elif any(not part.strip() for part in prompt.splitlines()):
-            errors.append(
-                _error(
-                    line,
-                    "invalid_prompt",
-                    "prompt",
-                    "prompt must not contain a blank line",
+            elif any(not part.strip() for part in lines):
+                errors.append(
+                    _error(
+                        line,
+                        "invalid_prompt",
+                        "prompt",
+                        "prompt must not contain a blank line",
+                    )
                 )
-            )
 
     targets = record.get("targets")
     targets_ok = (
